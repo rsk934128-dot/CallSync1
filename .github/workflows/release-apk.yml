@@ -2,12 +2,18 @@ name: Build & Release CallSync APK
 
 on:
   push:
+    branches:
+      - main
+      - master
     tags:
       - "v*"
+    paths-ignore:
+      - "README.md"
+      - "docs/**"
   workflow_dispatch:
     inputs:
       release_tag:
-        description: "Optional release tag (e.g. v1.0.0) to publish a GitHub Release"
+        description: "Optional release tag (e.g. v1.0.0); leave blank to update the 'latest' release"
         required: false
         type: string
         default: ""
@@ -23,6 +29,10 @@ on:
 
 permissions:
   contents: write
+
+concurrency:
+  group: callsync-apk-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref_type != 'tag' }}
 
 jobs:
   build-apk:
@@ -89,17 +99,6 @@ jobs:
           HAS_STORE_PASS: ${{ secrets.STORE_PASSWORD != '' }}
           HAS_KEY_PASS: ${{ secrets.KEY_PASSWORD != '' }}
         run: |
-          if [[ "${GITHUB_REF}" == refs/tags/* ]]; then
-            TAG_NAME="${GITHUB_REF_NAME}"
-            CREATE_RELEASE="true"
-          elif [[ -n "${INPUT_TAG}" ]]; then
-            TAG_NAME="${INPUT_TAG}"
-            CREATE_RELEASE="true"
-          else
-            TAG_NAME="build-${GITHUB_RUN_NUMBER}"
-            CREATE_RELEASE="false"
-          fi
-
           if [[ "${INPUT_BUILD_TYPE}" == "debug" ]]; then
             MODE="debug"
           elif [[ "${INPUT_BUILD_TYPE}" == "release" ]]; then
@@ -110,10 +109,31 @@ jobs:
             MODE="debug"
           fi
 
+          if [[ "${GITHUB_REF}" == refs/tags/* ]]; then
+            TAG_NAME="${GITHUB_REF_NAME}"
+            RELEASE_NAME="CallSync ${GITHUB_REF_NAME} (${MODE})"
+            IS_PRERELEASE="false"
+            if [[ "${MODE}" == "debug" ]]; then
+              IS_PRERELEASE="true"
+            fi
+          elif [[ -n "${INPUT_TAG}" ]]; then
+            TAG_NAME="${INPUT_TAG}"
+            RELEASE_NAME="CallSync ${INPUT_TAG} (${MODE})"
+            IS_PRERELEASE="false"
+            if [[ "${MODE}" == "debug" ]]; then
+              IS_PRERELEASE="true"
+            fi
+          else
+            TAG_NAME="latest"
+            RELEASE_NAME="CallSync Latest Build (#${GITHUB_RUN_NUMBER}, ${MODE})"
+            IS_PRERELEASE="true"
+          fi
+
           echo "tag_name=${TAG_NAME}" >> "$GITHUB_OUTPUT"
-          echo "create_release=${CREATE_RELEASE}" >> "$GITHUB_OUTPUT"
+          echo "release_name=${RELEASE_NAME}" >> "$GITHUB_OUTPUT"
           echo "build_mode=${MODE}" >> "$GITHUB_OUTPUT"
-          echo "Resolved tag=${TAG_NAME}, mode=${MODE}, create_release=${CREATE_RELEASE}"
+          echo "is_prerelease=${IS_PRERELEASE}" >> "$GITHUB_OUTPUT"
+          echo "Resolved tag=${TAG_NAME}, release_name=${RELEASE_NAME}, mode=${MODE}, prerelease=${IS_PRERELEASE}"
 
       - name: Verify release signing secrets
         if: steps.meta.outputs.build_mode == 'release'
@@ -196,8 +216,9 @@ jobs:
 
           cp "${SRC}" "${DEST}"
           sha256sum "${DEST}" | awk '{print $1 "  " $2}' | sed 's|release-artifacts/||' > "${DEST}.sha256"
+          APK_SIZE="$(du -h "${DEST}" | awk '{print $1}')"
           echo "apk_file=$(basename "${DEST}")" >> "$GITHUB_OUTPUT"
-          echo "apk_path=${DEST}" >> "$GITHUB_OUTPUT"
+          echo "apk_size=${APK_SIZE}" >> "$GITHUB_OUTPUT"
           ls -lh release-artifacts/
 
       - name: Clean up temporary keystore files
@@ -214,19 +235,34 @@ jobs:
           retention-days: 30
 
       - name: Publish GitHub Release
-        if: steps.meta.outputs.create_release == 'true'
         uses: softprops/action-gh-release@v2
         with:
           tag_name: ${{ steps.meta.outputs.tag_name }}
-          name: CallSync ${{ steps.meta.outputs.tag_name }} (${{ steps.meta.outputs.build_mode }})
+          target_commitish: ${{ github.sha }}
+          name: ${{ steps.meta.outputs.release_name }}
           draft: false
-          prerelease: ${{ steps.meta.outputs.build_mode == 'debug' }}
-          generate_release_notes: true
+          prerelease: ${{ steps.meta.outputs.is_prerelease == 'true' }}
+          generate_release_notes: ${{ steps.meta.outputs.tag_name != 'latest' }}
           files: release-artifacts/*
           body: |
-            **CallSync ${{ steps.meta.outputs.tag_name }}** APK build (`${{ steps.meta.outputs.build_mode }}`).
+            **${{ steps.meta.outputs.release_name }}**
+
+            - ফাইল: `${{ steps.pkg.outputs.apk_file }}` (${{ steps.pkg.outputs.apk_size }})
+            - কমিট: `${{ github.sha }}`
 
             ### ইনস্টলেশন ও যাচাই
             - নিচের `.apk` ফাইলটি ডাউনলোড করে Android ডিভাইসে ইনস্টল করুন।
             - ফাইল ইন্টিগ্রিটি যাচাই করতে `.sha256` চেকসাম ব্যবহার করতে পারেন।
             - প্রথমবার ইনস্টলের পর মাইক্রোফোন, ফোন স্টেট, কল লগ ও নোটিফিকেশন অনুমতি দিন এবং সেরা রেকর্ডিংয়ের জন্য ব্যাটারি অপ্টিমাইজেশন **Unrestricted** রাখুন।
+
+      - name: Write job summary
+        if: success()
+        run: |
+          {
+            echo "## CallSync APK Build Succeeded"
+            echo ""
+            echo "- **Release:** [${{ steps.meta.outputs.release_name }}](${{ github.server_url }}/${{ github.repository }}/releases/tag/${{ steps.meta.outputs.tag_name }})"
+            echo "- **APK:** \`${{ steps.pkg.outputs.apk_file }}\` (${{ steps.pkg.outputs.apk_size }})"
+            echo "- **Build mode:** \`${{ steps.meta.outputs.build_mode }}\`"
+            echo "- **Download:** Open the **Releases** tab (or scroll down to **Artifacts** on this run)."
+          } >> "$GITHUB_STEP_SUMMARY"
