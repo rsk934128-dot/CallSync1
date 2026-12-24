@@ -165,6 +165,59 @@ class LocalPrefsStore(context: Context) {
     get() = prefs.getBoolean(KEY_NOTIFY_WEBSITE_SYNC, true)
     set(value) = prefs.edit().putBoolean(KEY_NOTIFY_WEBSITE_SYNC, value).apply()
 
+  var autoDeleteUnstarredAfter30Days: Boolean
+    get() = prefs.getBoolean(KEY_AUTO_DELETE_UNSTARRED_30D, true)
+    set(value) = prefs.edit().putBoolean(KEY_AUTO_DELETE_UNSTARRED_30D, value).apply()
+
+  var lastAutoCleanupEpochMs: Long
+    get() = prefs.getLong(KEY_LAST_AUTO_CLEANUP_MS, 0L)
+    set(value) = prefs.edit().putLong(KEY_LAST_AUTO_CLEANUP_MS, value).apply()
+
+  fun getStarredRecordingIds(userId: String): Set<String> {
+    if (userId.isBlank()) return emptySet()
+    val raw = prefs.getString("${KEY_STARRED_IDS_PREFIX}$userId", null) ?: return emptySet()
+    return try {
+      val arr = JSONArray(raw)
+      buildSet {
+        for (i in 0 until arr.length()) {
+          val id = arr.optString(i, "").trim()
+          if (id.isNotEmpty()) add(id)
+        }
+      }
+    } catch (_: Exception) {
+      emptySet()
+    }
+  }
+
+  fun isRecordingStarred(userId: String, recordingId: String): Boolean {
+    if (userId.isBlank() || recordingId.isBlank()) return false
+    return getStarredRecordingIds(userId).contains(recordingId.trim())
+  }
+
+  fun toggleStarredRecording(userId: String, recordingId: String): Set<String> {
+    if (userId.isBlank() || recordingId.isBlank()) return getStarredRecordingIds(userId)
+    val cleanId = recordingId.trim()
+    val next = LinkedHashSet(getStarredRecordingIds(userId))
+    if (!next.add(cleanId)) {
+      next.remove(cleanId)
+    }
+    val arr = JSONArray()
+    next.forEach { arr.put(it) }
+    prefs.edit().putString("${KEY_STARRED_IDS_PREFIX}$userId", arr.toString()).apply()
+    return next
+  }
+
+  fun removeStarredRecording(userId: String, recordingId: String): Set<String> {
+    if (userId.isBlank() || recordingId.isBlank()) return getStarredRecordingIds(userId)
+    val next = LinkedHashSet(getStarredRecordingIds(userId))
+    if (next.remove(recordingId.trim())) {
+      val arr = JSONArray()
+      next.forEach { arr.put(it) }
+      prefs.edit().putString("${KEY_STARRED_IDS_PREFIX}$userId", arr.toString()).apply()
+    }
+    return next
+  }
+
   fun getSavedSearches(userId: String): List<String> {
     if (userId.isBlank()) return emptyList()
     return decodeStringList(prefs.getString("${KEY_SAVED_SEARCHES_PREFIX}$userId", null), maxLen = 80, maxCount = 15)
@@ -419,6 +472,9 @@ class LocalPrefsStore(context: Context) {
     private const val KEY_IMPORTED_DEVICE_FILE_KEYS = "callsync_imported_device_file_keys"
     private const val KEY_LAST_REMOTE_SYNC_NONCE = "callsync_last_remote_sync_nonce"
     private const val KEY_NOTIFY_WEBSITE_SYNC = "callsync_notify_website_sync"
+    private const val KEY_AUTO_DELETE_UNSTARRED_30D = "callsync_auto_delete_unstarred_30d"
+    private const val KEY_LAST_AUTO_CLEANUP_MS = "callsync_last_auto_cleanup_ms"
+    private const val KEY_STARRED_IDS_PREFIX = "callsync_starred_ids_"
     private const val KEY_SAVED_SEARCHES_PREFIX = "callsync_saved_searches_"
     private const val KEY_SAVED_TAGS_PREFIX = "callsync_saved_tags_"
     private const val IMPORTED_SIGS_FILE = ".callsync_imported_sigs.txt"

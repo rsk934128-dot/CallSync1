@@ -104,7 +104,7 @@ object HiddenVaultStorage {
     return null
   }
 
-  fun getHiddenVaultSummary(context: Context): HiddenVaultSummary {
+  fun listLocalVaultFiles(context: Context): List<File> {
     val hiddenDir = getHiddenVaultDir(context)
     val hiddenFiles =
       hiddenDir.listFiles()?.filter { it.isFile && it.name != NOMEDIA_FILE && it.length() > 0L }.orEmpty()
@@ -115,7 +115,11 @@ object HiddenVaultStorage {
       } else {
         emptyList()
       }
-    val allFiles = hiddenFiles + legacyFiles
+    return hiddenFiles + legacyFiles
+  }
+
+  fun getHiddenVaultSummary(context: Context): HiddenVaultSummary {
+    val allFiles = listLocalVaultFiles(context)
     return HiddenVaultSummary(
       fileCount = allFiles.size,
       totalBytes = allFiles.sumOf { it.length() },

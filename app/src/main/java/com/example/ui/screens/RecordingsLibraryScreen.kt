@@ -89,14 +89,18 @@ import com.example.model.RegisteredDevice
 import com.example.model.UploadStatus
 import com.example.recording.HiddenVaultStorage
 import com.example.recording.PlaybackState
+import com.example.recording.StorageCleanupSummary
 import com.example.ui.UiState
 import com.example.ui.components.BatchTagDialog
 import com.example.ui.components.EditRecordingDialog
 import com.example.ui.components.RecordingItemCard
 import com.example.ui.components.SavedVaultFiltersBar
+import com.example.ui.components.StorageCleanupControlCard
 import com.example.ui.components.VaultRangeFilterBar
 import com.example.ui.components.VaultRangeFilterState
 import com.example.ui.components.matchesVaultRangeFilter
+import com.example.ui.theme.AmberContainer
+import com.example.ui.theme.AmberWarning
 import com.example.ui.theme.CoralError
 import com.example.ui.theme.CyanContainer
 import com.example.ui.theme.CyanSecondary
@@ -115,6 +119,7 @@ import java.util.Locale
 
 private enum class RecordingFilter(val labelBn: String) {
   ALL("সবগুলো"),
+  STARRED("স্টার করা"),
   UPLOADED("সিঙ্কড"),
   PENDING("অপেক্ষমাণ"),
   FAILED("ব্যর্থ"),
@@ -127,6 +132,11 @@ fun RecordingsLibraryScreen(
   recordingsState: UiState<List<CallRecording>>,
   playbackState: PlaybackState,
   uploadingIds: Set<String>,
+  starredIds: Set<String> = emptySet(),
+  storageSummary: StorageCleanupSummary = StorageCleanupSummary(),
+  autoDeleteAfter30Days: Boolean = true,
+  isCleaningStorage: Boolean = false,
+  sharingRecordingId: String? = null,
   devices: List<RegisteredDevice> = emptyList(),
   currentDeviceId: String = "",
   requestedDeviceFilter: String? = null,
@@ -138,8 +148,14 @@ fun RecordingsLibraryScreen(
   onClearSavedSearches: () -> Unit = {},
   onSaveFilterTag: (String) -> Unit = {},
   onRemoveSavedFilterTag: (String) -> Unit = {},
+  onToggleStar: (String) -> Unit = {},
+  onToggleAutoDeleteAfter30Days: (Boolean) -> Unit = {},
+  onRunStorageCleanup: (List<CallRecording>) -> Unit = {},
+  onShareRecording: (CallRecording) -> Unit = {},
   onTogglePlay: (CallRecording) -> Unit,
   onSeekAudio: (Int) -> Unit,
+  onSkipAudio: (Int) -> Unit = {},
+  onCyclePlaybackSpeed: () -> Unit = {},
   onToggleSpeechBoost: () -> Unit = {},
   onUploadOne: (CallRecording) -> Unit,
   onUploadAllPending: (List<CallRecording>) -> Unit,
@@ -156,6 +172,7 @@ fun RecordingsLibraryScreen(
   var selectedDeviceFilter by remember { mutableStateOf<String?>(null) }
   var rangeFilterState by remember { mutableStateOf(VaultRangeFilterState()) }
   var showAdvancedDrawer by remember { mutableStateOf(false) }
+  var showStoragePanel by remember { mutableStateOf(false) }
 
   LaunchedEffect(requestedDeviceFilter) {
     if (!requestedDeviceFilter.isNullOrBlank()) {
@@ -310,12 +327,14 @@ fun RecordingsLibraryScreen(
           selectedDeviceFilter,
           rangeFilterState,
           deviceLookup,
+          starredIds,
         ) {
           allRecordings.filter { item ->
             val status = UploadStatus.safeValueOf(item.uploadStatus)
             val matchesFilter =
               when (selectedFilter) {
                 RecordingFilter.ALL -> true
+                RecordingFilter.STARRED -> item.id in starredIds
                 RecordingFilter.UPLOADED -> status == UploadStatus.UPLOADED
                 RecordingFilter.PENDING ->
                   status == UploadStatus.PENDING || status == UploadStatus.UPLOADING
@@ -397,15 +416,35 @@ fun RecordingsLibraryScreen(
         contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 12.dp, bottom = 92.dp),
         verticalArrangement = Arrangement.spacedBy(12.dp),
       ) {
-        // Compact Summary Header Strip
+        // Compact Summary Header Strip + Quick Storage Cleanup Toggle
         item(key = "summary_strip") {
           RecordingsSummaryHeader(
             totalCount = allRecordings.size,
             totalDurationSec = totalDurationSeconds,
             syncedCount = syncedCount,
-            vaultFileCount = vaultSummary.fileCount,
-            vaultTotalBytes = vaultSummary.totalBytes,
+            vaultFileCount = storageSummary.localFileCount.takeIf { it > 0 } ?: vaultSummary.fileCount,
+            vaultTotalBytes = storageSummary.totalLocalBytes.takeIf { it > 0L } ?: vaultSummary.totalBytes,
+            eligibleCleanupCount = storageSummary.eligibleCount,
+            storageExpanded = showStoragePanel,
+            onToggleStoragePanel = { showStoragePanel = !showStoragePanel },
           )
+        }
+
+        // Collapsible Storage & 30-Day Auto-Delete Panel
+        item(key = "storage_cleanup_panel") {
+          AnimatedVisibility(
+            visible = showStoragePanel,
+            enter = fadeIn() + expandVertically(),
+            exit = fadeOut() + shrinkVertically(),
+          ) {
+            StorageCleanupControlCard(
+              summary = storageSummary,
+              autoDeleteEnabled = autoDeleteAfter30Days,
+              isCleaning = isCleaningStorage,
+              onToggleAutoDelete = onToggleAutoDeleteAfter30Days,
+              onRunCleanupNow = { onRunStorageCleanup(allRecordings) },
+            )
+          }
         }
 
         // Search Bar + Advanced Filter & Export Drawer Toggle
@@ -1090,23 +1129,31 @@ fun RecordingsLibraryScreen(
                 searchTokens = searchTokens,
                 selectedTagFilter = selectedTagFilter,
                 isSelected = isSelected,
+                isStarred = recording.id in starredIds,
                 isThisActiveAudio = isThisPlaying,
                 isLoadingAudio = isThisLoadingAudio,
                 isPlaying = isThisPlaying && playbackState.playing,
                 speechBoostEnabled = playbackState.speechBoostEnabled,
+                playbackSpeed = playbackState.playbackSpeed,
                 positionMs = if (isThisPlaying) playbackState.positionMs else 0,
                 durationMs =
                   if (isThisPlaying && playbackState.durationMs > 0) playbackState.durationMs
                   else (recording.durationSeconds * 1000L).toInt().coerceAtLeast(1),
                 isUploading = isUploading,
+                isSharing = sharingRecordingId == recording.id,
                 onToggleSelect = {
                   selectedIds =
                     if (recording.id in selectedIds) selectedIds - recording.id
                     else selectedIds + recording.id
                 },
+                onToggleStar = { onToggleStar(recording.id) },
                 onTogglePlay = { onTogglePlay(recording) },
                 onSeek = onSeekAudio,
+                onSkipBackward = { onSkipAudio(-10_000) },
+                onSkipForward = { onSkipAudio(10_000) },
+                onCycleSpeed = onCyclePlaybackSpeed,
                 onToggleSpeechBoost = onToggleSpeechBoost,
+                onShare = { onShareRecording(recording) },
                 onUpload = { onUploadOne(recording) },
                 onTagClick = { clickedTag ->
                   selectedTagFilter =
@@ -1221,6 +1268,9 @@ private fun RecordingsSummaryHeader(
   syncedCount: Int,
   vaultFileCount: Int,
   vaultTotalBytes: Long,
+  eligibleCleanupCount: Int,
+  storageExpanded: Boolean,
+  onToggleStoragePanel: () -> Unit,
 ) {
   Surface(
     color = SlateCard,
@@ -1280,23 +1330,61 @@ private fun RecordingsSummaryHeader(
       }
 
       Row(
+        modifier =
+          Modifier.fillMaxWidth()
+            .minimumInteractiveComponentSize()
+            .clip(RoundedCornerShape(10.dp))
+            .clickable { onToggleStoragePanel() }
+            .padding(vertical = 4.dp, horizontal = 4.dp)
+            .testTag("toggle_storage_panel_button"),
         verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.spacedBy(6.dp),
+        horizontalArrangement = Arrangement.SpaceBetween,
       ) {
-        Icon(
-          imageVector = Icons.Rounded.Lock,
-          contentDescription = null,
-          tint = EmeraldBright,
-          modifier = Modifier.size(14.dp),
-        )
-        Text(
-          text =
-            "গোপন ভল্ট: $vaultFileCount ফাইল (${formatFileSize(vaultTotalBytes)}) · ক্লাউড ও ওয়েবে সিঙ্ক",
-          style = MaterialTheme.typography.labelSmall,
-          color = EmeraldBright,
-          maxLines = 1,
-          overflow = TextOverflow.Ellipsis,
-        )
+        Row(
+          verticalAlignment = Alignment.CenterVertically,
+          horizontalArrangement = Arrangement.spacedBy(6.dp),
+          modifier = Modifier.weight(1f),
+        ) {
+          Icon(
+            imageVector = Icons.Rounded.Lock,
+            contentDescription = null,
+            tint = EmeraldBright,
+            modifier = Modifier.size(14.dp),
+          )
+          Text(
+            text =
+              "ভল্ট: $vaultFileCount ফাইল (${formatFileSize(vaultTotalBytes)}) · স্টোরেজ",
+            style = MaterialTheme.typography.labelSmall,
+            color = EmeraldBright,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+          )
+        }
+        Surface(
+          color =
+            when {
+              eligibleCleanupCount > 0 -> AmberContainer
+              storageExpanded -> EmeraldContainer
+              else -> SlateElevated
+            },
+          shape = RoundedCornerShape(50),
+        ) {
+          Text(
+            text =
+              when {
+                eligibleCleanupCount > 0 -> "ক্লিন ($eligibleCleanupCount)"
+                storageExpanded -> "বন্ধ করুন"
+                else -> "৩০ দিন রুল"
+              },
+            style = MaterialTheme.typography.labelSmall,
+            color =
+              when {
+                eligibleCleanupCount > 0 -> AmberWarning
+                else -> EmeraldBright
+              },
+            modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp),
+          )
+        }
       }
     }
   }

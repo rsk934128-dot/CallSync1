@@ -21,6 +21,7 @@ import com.example.model.UploadStatus
 import com.example.model.UserConfig
 import com.example.model.WebhookLog
 import com.example.recording.AudioPlaybackManager
+import com.example.recording.AudioShareHelper
 import com.example.recording.CallMonitorService
 import com.example.recording.CallRecorderService
 import com.example.recording.DeviceCallFolderImporter
@@ -30,6 +31,8 @@ import com.example.recording.LiveRecorderState
 import com.example.recording.PendingCloudUploadManager
 import com.example.recording.PlaybackState
 import com.example.recording.RecorderStateHolder
+import com.example.recording.StorageCleanupManager
+import com.example.recording.StorageCleanupSummary
 import com.example.recording.SyncNotificationHelper
 import com.example.ui.security.AppLockController
 import com.google.firebase.Timestamp
@@ -134,7 +137,24 @@ class CallSyncViewModel(
   private val _savedFilterTags = MutableStateFlow(prefsStore.getSavedFilterTags(currentUserId))
   val savedFilterTags: StateFlow<List<String>> = _savedFilterTags.asStateFlow()
 
+  private val _starredIds = MutableStateFlow(prefsStore.getStarredRecordingIds(currentUserId))
+  val starredIds: StateFlow<Set<String>> = _starredIds.asStateFlow()
+
+  private val _autoDeleteAfter30Days =
+    MutableStateFlow(prefsStore.autoDeleteUnstarredAfter30Days)
+  val autoDeleteAfter30Days: StateFlow<Boolean> = _autoDeleteAfter30Days.asStateFlow()
+
+  private val _storageSummary = MutableStateFlow(StorageCleanupSummary())
+  val storageSummary: StateFlow<StorageCleanupSummary> = _storageSummary.asStateFlow()
+
+  private val _isCleaningStorage = MutableStateFlow(false)
+  val isCleaningStorage: StateFlow<Boolean> = _isCleaningStorage.asStateFlow()
+
+  private val _sharingRecordingId = MutableStateFlow<String?>(null)
+  val sharingRecordingId: StateFlow<String?> = _sharingRecordingId.asStateFlow()
+
   private var pendingVaultPrefWrites = 0
+  private var autoCleanupAttemptedThisSession = false
   private val cloudSyncMutex = Mutex()
   private val autoSyncedAttemptIds = HashSet<String>()
   private var batchUploadJob: kotlinx.coroutines.Job? = null
@@ -225,7 +245,9 @@ class CallSyncViewModel(
             )
           }
           .toList()
-      UiState.Success(localOnlyRecords + remoteList) as UiState<List<CallRecording>>
+      val combined = localOnlyRecords + remoteList
+      maybeRunDailyAutoCleanupAndRefreshSummary(combined)
+      UiState.Success(combined) as UiState<List<CallRecording>>
     }
       .catch { error ->
         val firestoreError =
@@ -486,8 +508,178 @@ class CallSyncViewModel(
     playbackManager.seekTo(positionMs)
   }
 
+  fun skipAudio(deltaMs: Int) {
+    playbackManager.skipBy(deltaMs)
+  }
+
+  fun setPlaybackSpeed(speed: Float) {
+    playbackManager.setPlaybackSpeed(speed)
+  }
+
+  fun cyclePlaybackSpeed() {
+    playbackManager.cyclePlaybackSpeed()
+  }
+
   fun toggleSpeechBoost() {
     playbackManager.toggleSpeechBoost()
+  }
+
+  fun toggleStarRecording(recordingId: String) {
+    if (recordingId.isBlank()) return
+    val next = prefsStore.toggleStarredRecording(currentUserId, recordingId)
+    val nowStarred = recordingId in next
+    _starredIds.value = next
+    _actionMessage.value =
+      if (nowStarred) "কলটি স্টার করা হয়েছে — ৩০ দিনের অটো-ডিলিট থেকে সুরক্ষিত ★"
+      else "স্টার চিহ্ন সরানো হয়েছে"
+    refreshStorageSummary()
+  }
+
+  fun toggleAutoDeleteAfter30Days(enabled: Boolean) {
+    prefsStore.autoDeleteUnstarredAfter30Days = enabled
+    _autoDeleteAfter30Days.value = enabled
+    _actionMessage.value =
+      if (enabled) "৩০ দিনের বেশি পুরোনো আনস্টার্ড লোকাল অডিও অটো-ডিলিট চালু হয়েছে ✓"
+      else "অটো-ডিলিট বন্ধ করা হয়েছে"
+    if (enabled) {
+      val currentList = (recordingsState.value as? UiState.Success)?.data.orEmpty()
+      if (currentList.isNotEmpty()) {
+        runStorageCleanupInternal(currentList, showSummaryToast = true)
+      }
+    }
+  }
+
+  fun runManualStorageCleanup(recordings: List<CallRecording>) {
+    if (_isCleaningStorage.value) return
+    runStorageCleanupInternal(recordings, showSummaryToast = true)
+  }
+
+  fun refreshStorageSummary(recordingsOverride: List<CallRecording>? = null) {
+    val list =
+      recordingsOverride ?: (recordingsState.value as? UiState.Success)?.data.orEmpty()
+    viewModelScope.launch(Dispatchers.IO) {
+      _storageSummary.value =
+        StorageCleanupManager.computeSummary(
+          context = appContext,
+          userId = currentUserId,
+          recordings = list,
+        )
+    }
+  }
+
+  private fun maybeRunDailyAutoCleanupAndRefreshSummary(recordings: List<CallRecording>) {
+    viewModelScope.launch(Dispatchers.IO) {
+      val now = System.currentTimeMillis()
+      val lastCleanup = prefsStore.lastAutoCleanupEpochMs
+      val dueForAutoCleanup =
+        !autoCleanupAttemptedThisSession &&
+          prefsStore.autoDeleteUnstarredAfter30Days &&
+          recordings.isNotEmpty() &&
+          now - lastCleanup >= StorageCleanupManager.DAY_MS
+      if (dueForAutoCleanup) {
+        autoCleanupAttemptedThisSession = true
+        val res =
+          StorageCleanupManager.cleanupExpiredUnstarredLocalFiles(
+            context = appContext,
+            userId = currentUserId,
+            recordings = recordings,
+            activeRecordingId = playbackState.value.activeRecordingId,
+            nowEpochMs = now,
+          )
+        if (res.deletedCount > 0) {
+          val freedMb = String.format(java.util.Locale.US, "%.1f", res.freedBytes / (1024f * 1024f))
+          _actionMessage.value =
+            "৩০ দিনের পুরোনো ${res.deletedCount}টি আনস্টার্ড লোকাল ফাইল ক্লিন হয়েছে ($freedMb MB মুক্ত)"
+        }
+      }
+      _storageSummary.value =
+        StorageCleanupManager.computeSummary(
+          context = appContext,
+          userId = currentUserId,
+          recordings = recordings,
+        )
+    }
+  }
+
+  private fun runStorageCleanupInternal(
+    recordings: List<CallRecording>,
+    showSummaryToast: Boolean,
+  ) {
+    viewModelScope.launch {
+      _isCleaningStorage.value = true
+      try {
+        val result =
+          withContext(Dispatchers.IO) {
+            StorageCleanupManager.cleanupExpiredUnstarredLocalFiles(
+              context = appContext,
+              userId = currentUserId,
+              recordings = recordings,
+              activeRecordingId = playbackState.value.activeRecordingId,
+            )
+          }
+        val refreshed =
+          withContext(Dispatchers.IO) {
+            StorageCleanupManager.computeSummary(
+              context = appContext,
+              userId = currentUserId,
+              recordings = recordings,
+            )
+          }
+        _storageSummary.value = refreshed
+        if (showSummaryToast) {
+          _actionMessage.value =
+            if (result.deletedCount > 0) {
+              val freedMb =
+                String.format(java.util.Locale.US, "%.1f", result.freedBytes / (1024f * 1024f))
+              "${result.deletedCount}টি পুরোনো আনস্টার্ড অডিও ফাইল মুছে $freedMb MB জায়গা খালি হয়েছে ✓"
+            } else {
+              "৩০ দিনের বেশি পুরোনো কোনো আনস্টার্ড লোকাল ফাইল পাওয়া যায়নি"
+            }
+        }
+      } finally {
+        _isCleaningStorage.value = false
+      }
+    }
+  }
+
+  fun shareRecording(activityContext: Context, recording: CallRecording) {
+    if (_sharingRecordingId.value != null) return
+    viewModelScope.launch {
+      _sharingRecordingId.value = recording.id
+      try {
+        var playable =
+          withContext(Dispatchers.IO) {
+            HiddenVaultStorage.resolvePlayableFile(
+              context = appContext,
+              localFilePath = recording.localFilePath,
+              recordingId = recording.id,
+              fileName = recording.fileName,
+            )
+          }
+        if (playable == null && (recording.audioUrl.isNotBlank() || recording.audioChunkCount > 0L)) {
+          val downloadRes = repository.downloadCloudAudioToVault(appContext, currentUserId, recording)
+          playable = downloadRes.getOrNull()
+          if (playable == null) {
+            _actionMessage.value =
+              downloadRes.exceptionOrNull()?.localizedMessage ?: "শেয়ার করার জন্য ক্লাউড থেকে অডিও নামানো যায়নি"
+            return@launch
+          }
+        }
+        if (playable == null || !playable.exists() || playable.length() <= 0L) {
+          _actionMessage.value = "শেয়ার করার মতো অডিও ফাইল পাওয়া যায়নি"
+          return@launch
+        }
+        val shareFile = AudioShareHelper.prepareShareFile(appContext, playable, recording)
+        val launched = AudioShareHelper.launchShareSheet(activityContext, shareFile, recording)
+        if (launched.isFailure) {
+          _actionMessage.value = "শেয়ার স্ক্রিন খোলা যায়নি: ${launched.exceptionOrNull()?.localizedMessage ?: "ত্রুটি"}"
+        }
+      } catch (e: Exception) {
+        _actionMessage.value = "অডিও শেয়ার করতে সমস্যা হয়েছে: ${e.localizedMessage ?: "ত্রুটি"}"
+      } finally {
+        _sharingRecordingId.value = null
+      }
+    }
   }
 
   fun uploadRecordingToWebsite(recording: CallRecording) {
@@ -871,6 +1063,7 @@ class CallSyncViewModel(
     viewModelScope.launch {
       val removedFromQueue = PendingCloudUploadManager.removeByRecordingId(appContext, recording.id)
       deleteLocalHiddenCopies(recording)
+      _starredIds.value = prefsStore.removeStarredRecording(currentUserId, recording.id)
       if (removedFromQueue) {
         repository.deleteRecording(currentUserId, recording.id)
         _actionMessage.value = "ফোনের রেকর্ডিং মুছে ফেলা হয়েছে"
@@ -923,6 +1116,7 @@ class CallSyncViewModel(
       recordings.forEach { rec ->
         val wasQueued = PendingCloudUploadManager.removeByRecordingId(appContext, rec.id)
         deleteLocalHiddenCopies(rec)
+        _starredIds.value = prefsStore.removeStarredRecording(currentUserId, rec.id)
         if (!wasQueued) remoteIds += rec.id
       }
       if (remoteIds.isEmpty()) {

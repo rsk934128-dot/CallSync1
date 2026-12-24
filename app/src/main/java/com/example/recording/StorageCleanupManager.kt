@@ -1,0 +1,204 @@
+package com.example.recording
+
+import android.content.Context
+import com.example.data.LocalPrefsStore
+import com.example.model.CallRecording
+import java.io.File
+
+data class StorageCleanupSummary(
+  val localFileCount: Int = 0,
+  val totalLocalBytes: Long = 0L,
+  val starredCount: Int = 0,
+  val eligibleCount: Int = 0,
+  val eligibleBytes: Long = 0L,
+  val queuedProtectedCount: Int = 0,
+)
+
+data class StorageCleanupResult(
+  val deletedCount: Int,
+  val freedBytes: Long,
+)
+
+/**
+ * Manages local phone vault retention safely: protects starred/favorite calls and unsynced
+ * offline backup queue items, and cleans up only unstarred local audio files older than the
+ * configured retention period (default 30 days) without removing cloud records.
+ */
+object StorageCleanupManager {
+  const val DEFAULT_RETENTION_DAYS = 30
+  const val DAY_MS = 24L * 60L * 60L * 1000L
+
+  fun computeSummary(
+    context: Context,
+    userId: String,
+    recordings: List<CallRecording>,
+    retentionDays: Int = DEFAULT_RETENTION_DAYS,
+    nowEpochMs: Long = System.currentTimeMillis(),
+  ): StorageCleanupSummary {
+    val prefs = LocalPrefsStore(context)
+    val starredIds = prefs.getStarredRecordingIds(userId)
+    val vaultFiles = HiddenVaultStorage.listLocalVaultFiles(context)
+    val cutoffMs = nowEpochMs - retentionDays.toLong().coerceAtLeast(1L) * DAY_MS
+
+    val matchedPaths = HashSet<String>()
+    var eligibleCount = 0
+    var eligibleBytes = 0L
+    var queuedProtectedCount = 0
+
+    for (rec in recordings) {
+      val resolved =
+        HiddenVaultStorage.resolvePlayableFile(
+          context = context,
+          localFilePath = rec.localFilePath,
+          recordingId = rec.id,
+          fileName = rec.fileName,
+        ) ?: continue
+      val path = resolved.canonicalPathSafe()
+      if (!matchedPaths.add(path)) continue
+
+      val isQueued = PendingCloudUploadManager.isRecordingQueued(rec.id)
+      if (isQueued) {
+        queuedProtectedCount += 1
+        continue
+      }
+      if (rec.id in starredIds) continue
+
+      val ageTimestampMs = recordingTimestampMs(rec, resolved)
+      if (ageTimestampMs <= cutoffMs) {
+        eligibleCount += 1
+        eligibleBytes += resolved.length()
+      }
+    }
+
+    // Also inspect any orphaned vault files not linked to a loaded recording.
+    for (file in vaultFiles) {
+      val path = file.canonicalPathSafe()
+      if (path in matchedPaths) continue
+      if (isFileReferencedByQueue(file, recordings, starredIds)) continue
+      if (file.lastModified() in 1L..cutoffMs) {
+        eligibleCount += 1
+        eligibleBytes += file.length()
+      }
+    }
+
+    return StorageCleanupSummary(
+      localFileCount = vaultFiles.size,
+      totalLocalBytes = vaultFiles.sumOf { it.length() },
+      starredCount = recordings.count { it.id in starredIds },
+      eligibleCount = eligibleCount,
+      eligibleBytes = eligibleBytes,
+      queuedProtectedCount = queuedProtectedCount,
+    )
+  }
+
+  fun cleanupExpiredUnstarredLocalFiles(
+    context: Context,
+    userId: String,
+    recordings: List<CallRecording>,
+    retentionDays: Int = DEFAULT_RETENTION_DAYS,
+    activeRecordingId: String? = null,
+    nowEpochMs: Long = System.currentTimeMillis(),
+  ): StorageCleanupResult {
+    val prefs = LocalPrefsStore(context)
+    val starredIds = prefs.getStarredRecordingIds(userId)
+    val cutoffMs = nowEpochMs - retentionDays.toLong().coerceAtLeast(1L) * DAY_MS
+
+    val protectedPaths = HashSet<String>()
+    val handledPaths = HashSet<String>()
+    var deletedCount = 0
+    var freedBytes = 0L
+
+    for (rec in recordings) {
+      val resolved =
+        HiddenVaultStorage.resolvePlayableFile(
+          context = context,
+          localFilePath = rec.localFilePath,
+          recordingId = rec.id,
+          fileName = rec.fileName,
+        ) ?: continue
+      val path = resolved.canonicalPathSafe()
+      if (!handledPaths.add(path)) continue
+
+      val isProtected =
+        rec.id == activeRecordingId ||
+          rec.id in starredIds ||
+          PendingCloudUploadManager.isRecordingQueued(rec.id)
+      if (isProtected) {
+        protectedPaths.add(path)
+        continue
+      }
+
+      val ageTimestampMs = recordingTimestampMs(rec, resolved)
+      if (ageTimestampMs <= cutoffMs) {
+        val bytes = resolved.length()
+        if (resolved.delete()) {
+          deletedCount += 1
+          freedBytes += bytes
+        }
+        val cloudCache =
+          HiddenVaultStorage.createCloudCacheVaultFile(context, rec.id, rec.fileName)
+        if (cloudCache.exists() && cloudCache.canonicalPathSafe() != path) {
+          val cacheBytes = cloudCache.length()
+          if (cloudCache.delete()) {
+            deletedCount += 1
+            freedBytes += cacheBytes
+          }
+        }
+      }
+    }
+
+    // Remove expired orphaned vault files that are neither queued nor currently playing.
+    val vaultFiles = HiddenVaultStorage.listLocalVaultFiles(context)
+    for (file in vaultFiles) {
+      val path = file.canonicalPathSafe()
+      if (path in handledPaths || path in protectedPaths) continue
+      if (isFileReferencedByQueue(file, recordings, starredIds)) continue
+      if (file.lastModified() in 1L..cutoffMs) {
+        val bytes = file.length()
+        if (file.delete()) {
+          deletedCount += 1
+          freedBytes += bytes
+        }
+      }
+    }
+
+    // Clear stale temporary shared audio exports (>24h).
+    AudioShareHelper.pruneOldSharedFiles(context)
+    prefs.lastAutoCleanupEpochMs = nowEpochMs
+    return StorageCleanupResult(deletedCount = deletedCount, freedBytes = freedBytes)
+  }
+
+  private fun recordingTimestampMs(recording: CallRecording, file: File): Long {
+    val recMs = recording.createdAt?.toDate()?.time ?: recording.updatedAt?.toDate()?.time ?: 0L
+    return if (recMs > 0L) recMs else file.lastModified()
+  }
+
+  private fun isFileReferencedByQueue(
+    file: File,
+    recordings: List<CallRecording>,
+    starredIds: Set<String>,
+  ): Boolean {
+    val fileName = file.name
+    val canonical = file.canonicalPathSafe()
+    return PendingCloudUploadManager.pendingItemsFlow.value.any { item ->
+      item.localVaultPath == file.absolutePath ||
+        item.localVaultPath == canonical ||
+        (item.targetRecordingId.isNotBlank() && fileName.contains(item.targetRecordingId)) ||
+        (item.displayFileName.isNotBlank() && fileName == item.displayFileName)
+    } ||
+      recordings.any { rec ->
+        (rec.id in starredIds || PendingCloudUploadManager.isRecordingQueued(rec.id)) &&
+          (rec.localFilePath == file.absolutePath ||
+            rec.localFilePath == canonical ||
+            (rec.id.isNotBlank() && fileName.contains(rec.id)) ||
+            (rec.fileName.isNotBlank() && fileName == rec.fileName))
+      }
+  }
+
+  private fun File.canonicalPathSafe(): String =
+    try {
+      canonicalPath
+    } catch (_: Exception) {
+      absolutePath
+    }
+}

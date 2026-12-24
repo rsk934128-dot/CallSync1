@@ -46,12 +46,17 @@ import androidx.compose.material.icons.rounded.CloudUpload
 import androidx.compose.material.icons.rounded.DeleteOutline
 import androidx.compose.material.icons.rounded.Edit
 import androidx.compose.material.icons.rounded.ErrorOutline
+import androidx.compose.material.icons.rounded.Forward10
 import androidx.compose.material.icons.rounded.GraphicEq
 import androidx.compose.material.icons.rounded.Mic
 import androidx.compose.material.icons.rounded.Pause
 import androidx.compose.material.icons.rounded.Phone
 import androidx.compose.material.icons.rounded.PlayArrow
+import androidx.compose.material.icons.rounded.Replay10
+import androidx.compose.material.icons.rounded.Share
 import androidx.compose.material.icons.rounded.Smartphone
+import androidx.compose.material.icons.rounded.Star
+import androidx.compose.material.icons.rounded.StarOutline
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Card
@@ -88,6 +93,7 @@ import androidx.compose.ui.unit.dp
 import com.example.model.CallDirection
 import com.example.model.CallRecording
 import com.example.model.UploadStatus
+import com.example.recording.AudioPlaybackManager
 import com.example.ui.screens.formatDurationMmSs
 import com.example.ui.screens.formatFileSize
 import com.example.ui.screens.formatRecordingTimestamp
@@ -117,17 +123,25 @@ fun RecordingItemCard(
   searchTokens: List<String>,
   selectedTagFilter: String?,
   isSelected: Boolean,
+  isStarred: Boolean = false,
   isThisActiveAudio: Boolean,
   isLoadingAudio: Boolean,
   isPlaying: Boolean,
   speechBoostEnabled: Boolean,
+  playbackSpeed: Float = 1.0f,
   positionMs: Int,
   durationMs: Int,
   isUploading: Boolean,
+  isSharing: Boolean = false,
   onToggleSelect: () -> Unit,
+  onToggleStar: () -> Unit = {},
   onTogglePlay: () -> Unit,
   onSeek: (Int) -> Unit,
+  onSkipBackward: () -> Unit = {},
+  onSkipForward: () -> Unit = {},
+  onCycleSpeed: () -> Unit = {},
   onToggleSpeechBoost: () -> Unit,
+  onShare: () -> Unit = {},
   onUpload: () -> Unit,
   onTagClick: (String) -> Unit,
   onEdit: () -> Unit,
@@ -192,6 +206,7 @@ fun RecordingItemCard(
     when {
       isSelected -> EmeraldBright
       isThisActiveAudio -> EmeraldPrimary.copy(alpha = 0.72f)
+      isStarred -> AmberWarning.copy(alpha = 0.45f)
       isHovered -> EmeraldBright.copy(alpha = 0.55f)
       else -> SlateBorder
     }
@@ -302,6 +317,20 @@ fun RecordingItemCard(
               maxLines = 1,
             )
           }
+        }
+
+        IconButton(
+          onClick = onToggleStar,
+          modifier =
+            Modifier.minimumInteractiveComponentSize()
+              .testTag("star_button_${recording.id}"),
+        ) {
+          Icon(
+            imageVector = if (isStarred) Icons.Rounded.Star else Icons.Rounded.StarOutline,
+            contentDescription = if (isStarred) "স্টার সরান" else "স্টার করুন",
+            tint = if (isStarred) AmberWarning else MaterialTheme.colorScheme.onSurfaceVariant,
+            modifier = Modifier.size(22.dp),
+          )
         }
 
         Checkbox(
@@ -637,6 +666,74 @@ fun RecordingItemCard(
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
               )
             }
+            Row(
+              modifier = Modifier.fillMaxWidth().padding(top = 6.dp),
+              horizontalArrangement = Arrangement.SpaceBetween,
+              verticalAlignment = Alignment.CenterVertically,
+            ) {
+              Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(2.dp),
+              ) {
+                IconButton(
+                  onClick = onSkipBackward,
+                  modifier =
+                    Modifier.minimumInteractiveComponentSize().testTag("skip_back_10s_button"),
+                ) {
+                  Icon(
+                    imageVector = Icons.Rounded.Replay10,
+                    contentDescription = "১০ সেকেন্ড পেছনে",
+                    tint = CyanSecondary,
+                    modifier = Modifier.size(24.dp),
+                  )
+                }
+                IconButton(
+                  onClick = onTogglePlay,
+                  modifier =
+                    Modifier.minimumInteractiveComponentSize().testTag("player_play_pause_button"),
+                ) {
+                  Icon(
+                    imageVector = if (isPlaying) Icons.Rounded.Pause else Icons.Rounded.PlayArrow,
+                    contentDescription = if (isPlaying) "বিরতি" else "শুনুন",
+                    tint = EmeraldBright,
+                    modifier = Modifier.size(26.dp),
+                  )
+                }
+                IconButton(
+                  onClick = onSkipForward,
+                  modifier =
+                    Modifier.minimumInteractiveComponentSize().testTag("skip_forward_10s_button"),
+                ) {
+                  Icon(
+                    imageVector = Icons.Rounded.Forward10,
+                    contentDescription = "১০ সেকেন্ড সামনে",
+                    tint = CyanSecondary,
+                    modifier = Modifier.size(24.dp),
+                  )
+                }
+              }
+
+              FilterChip(
+                selected = kotlin.math.abs(playbackSpeed - 1.0f) > 0.01f,
+                onClick = onCycleSpeed,
+                label = {
+                  Text(
+                    text = "গতি ${AudioPlaybackManager.formatSpeedLabel(playbackSpeed)}",
+                    style =
+                      MaterialTheme.typography.labelSmall.copy(
+                        fontFamily = MonoFontFamily,
+                        fontWeight = FontWeight.SemiBold,
+                      ),
+                  )
+                },
+                colors =
+                  FilterChipDefaults.filterChipColors(
+                    selectedContainerColor = CyanContainer,
+                    selectedLabelColor = CyanSecondary,
+                  ),
+                modifier = Modifier.minimumInteractiveComponentSize().testTag("playback_speed_chip"),
+              )
+            }
           }
         }
       }
@@ -735,6 +832,26 @@ fun RecordingItemCard(
         }
 
         Row {
+          IconButton(
+            onClick = onShare,
+            enabled = !isSharing,
+            modifier = Modifier.minimumInteractiveComponentSize().testTag("share_button_${recording.id}"),
+          ) {
+            if (isSharing) {
+              CircularProgressIndicator(
+                modifier = Modifier.size(16.dp),
+                color = CyanSecondary,
+                strokeWidth = 2.dp,
+              )
+            } else {
+              Icon(
+                imageVector = Icons.Rounded.Share,
+                contentDescription = "অডিও শেয়ার করুন",
+                tint = CyanSecondary,
+                modifier = Modifier.size(20.dp),
+              )
+            }
+          }
           IconButton(
             onClick = onEdit,
             modifier = Modifier.minimumInteractiveComponentSize().testTag("edit_button_${recording.id}"),

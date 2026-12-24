@@ -26,6 +26,7 @@ data class PlaybackState(
   val positionMs: Int = 0,
   val durationMs: Int = 0,
   val speechBoostEnabled: Boolean = true,
+  val playbackSpeed: Float = 1.0f,
   val error: String? = null,
 )
 
@@ -36,6 +37,7 @@ class AudioPlaybackManager(private val scope: CoroutineScope) {
   private var audioManagerRef: AudioManager? = null
   private var progressJob: Job? = null
   private var boostEnabled: Boolean = true
+  private var currentSpeed: Float = 1.0f
 
   private val _state = MutableStateFlow(PlaybackState())
   val state: StateFlow<PlaybackState> = _state.asStateFlow()
@@ -50,6 +52,29 @@ class AudioPlaybackManager(private val scope: CoroutineScope) {
     _state.value = _state.value.copy(speechBoostEnabled = boostEnabled)
   }
 
+  fun setPlaybackSpeed(speed: Float) {
+    val sanitized = SUPPORTED_SPEEDS.minByOrNull { kotlin.math.abs(it - speed) } ?: 1.0f
+    currentSpeed = sanitized
+    applyPlaybackSpeedIfPlaying()
+    _state.value = _state.value.copy(playbackSpeed = currentSpeed)
+  }
+
+  fun cyclePlaybackSpeed() {
+    val idx = SUPPORTED_SPEEDS.indexOfFirst { kotlin.math.abs(it - currentSpeed) < 0.01f }
+    val nextSpeed = SUPPORTED_SPEEDS[(idx + 1) % SUPPORTED_SPEEDS.size]
+    setPlaybackSpeed(nextSpeed)
+  }
+
+  fun skipBy(deltaMs: Int) {
+    val mp = player ?: return
+    val basePos = try {
+      mp.currentPosition
+    } catch (_: Exception) {
+      _state.value.positionMs
+    }
+    seekTo(basePos + deltaMs)
+  }
+
   fun togglePlay(context: Context, recordingId: String, file: File?) {
     val current = _state.value
     if (current.activeRecordingId == recordingId && player != null) {
@@ -57,12 +82,24 @@ class AudioPlaybackManager(private val scope: CoroutineScope) {
       if (mp.isPlaying) {
         mp.pause()
         progressJob?.cancel()
-        _state.value = current.copy(playing = false, loadingRecordingId = null, positionMs = mp.currentPosition)
+        _state.value =
+          current.copy(
+            playing = false,
+            loadingRecordingId = null,
+            positionMs = mp.currentPosition,
+            playbackSpeed = currentSpeed,
+          )
       } else {
         ensureSpeakerMediaRouting(context)
         mp.start()
+        applyPlaybackSpeedIfPlaying()
         startProgressLoop()
-        _state.value = current.copy(playing = true, loadingRecordingId = null)
+        _state.value =
+          current.copy(
+            playing = true,
+            loadingRecordingId = null,
+            playbackSpeed = currentSpeed,
+          )
       }
       return
     }
@@ -74,6 +111,7 @@ class AudioPlaybackManager(private val scope: CoroutineScope) {
           activeRecordingId = recordingId,
           playing = false,
           speechBoostEnabled = boostEnabled,
+          playbackSpeed = currentSpeed,
           error = "এই ডিভাইস বা ক্লাউডে অডিও ফাইলটি পাওয়া যায়নি",
         )
       return
@@ -104,11 +142,13 @@ class AudioPlaybackManager(private val scope: CoroutineScope) {
                 positionMs = 0,
                 durationMs = 0,
                 speechBoostEnabled = boostEnabled,
+                playbackSpeed = currentSpeed,
               )
           }
           start()
         }
       player = mp
+      applyPlaybackSpeedIfPlaying()
       attachLoudnessEnhancer(mp.audioSessionId)
       _state.value =
         PlaybackState(
@@ -118,6 +158,7 @@ class AudioPlaybackManager(private val scope: CoroutineScope) {
           positionMs = 0,
           durationMs = mp.duration.coerceAtLeast(1),
           speechBoostEnabled = boostEnabled,
+          playbackSpeed = currentSpeed,
         )
       startProgressLoop()
     } catch (e: Exception) {
@@ -128,6 +169,7 @@ class AudioPlaybackManager(private val scope: CoroutineScope) {
           loadingRecordingId = null,
           playing = false,
           speechBoostEnabled = boostEnabled,
+          playbackSpeed = currentSpeed,
           error = e.localizedMessage ?: "অডিও চালু করা যায়নি",
         )
     }
@@ -140,6 +182,7 @@ class AudioPlaybackManager(private val scope: CoroutineScope) {
         loadingRecordingId = null,
         playing = false,
         speechBoostEnabled = boostEnabled,
+        playbackSpeed = currentSpeed,
         error = message,
       )
   }
@@ -154,7 +197,37 @@ class AudioPlaybackManager(private val scope: CoroutineScope) {
   fun stop() {
     progressJob?.cancel()
     releasePlayerOnly()
-    _state.value = PlaybackState(speechBoostEnabled = boostEnabled)
+    _state.value =
+      PlaybackState(
+        speechBoostEnabled = boostEnabled,
+        playbackSpeed = currentSpeed,
+      )
+  }
+
+  private fun applyPlaybackSpeedIfPlaying() {
+    if (Build.VERSION.SDK_INT < Build.VERSION_CODES.M) return
+    val mp = player ?: return
+    try {
+      // Only update PlaybackParams while actively playing so paused tracks don't auto-start.
+      if (mp.isPlaying) {
+        val params = mp.playbackParams
+        params.speed = currentSpeed
+        mp.playbackParams = params
+      }
+    } catch (_: Exception) {}
+  }
+
+  companion object {
+    val SUPPORTED_SPEEDS = listOf(1.0f, 1.25f, 1.5f, 2.0f)
+
+    fun formatSpeedLabel(speed: Float): String =
+      when {
+        kotlin.math.abs(speed - 1.0f) < 0.01f -> "1x"
+        kotlin.math.abs(speed - 1.25f) < 0.01f -> "1.25x"
+        kotlin.math.abs(speed - 1.5f) < 0.01f -> "1.5x"
+        kotlin.math.abs(speed - 2.0f) < 0.01f -> "2x"
+        else -> "${speed}x"
+      }
   }
 
   private fun attachLoudnessEnhancer(audioSessionId: Int) {

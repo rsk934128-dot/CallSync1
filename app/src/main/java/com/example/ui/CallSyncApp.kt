@@ -193,6 +193,11 @@ fun AuthenticatedCallSyncShell(
   val deviceFolderState by vm.deviceFolderState.collectAsStateWithLifecycle()
   val savedSearches by vm.savedSearches.collectAsStateWithLifecycle()
   val savedFilterTags by vm.savedFilterTags.collectAsStateWithLifecycle()
+  val starredIds by vm.starredIds.collectAsStateWithLifecycle()
+  val autoDeleteAfter30Days by vm.autoDeleteAfter30Days.collectAsStateWithLifecycle()
+  val storageSummary by vm.storageSummary.collectAsStateWithLifecycle()
+  val isCleaningStorage by vm.isCleaningStorage.collectAsStateWithLifecycle()
+  val sharingRecordingId by vm.sharingRecordingId.collectAsStateWithLifecycle()
 
   val requiredPermissions =
     remember {
@@ -690,6 +695,11 @@ fun AuthenticatedCallSyncShell(
                 recordingsState = recordingsState,
                 playbackState = playbackState,
                 uploadingIds = uploadingIds,
+                starredIds = starredIds,
+                storageSummary = storageSummary,
+                autoDeleteAfter30Days = autoDeleteAfter30Days,
+                isCleaningStorage = isCleaningStorage,
+                sharingRecordingId = sharingRecordingId,
                 devices = devicesList,
                 currentDeviceId = vm.currentDeviceId,
                 requestedDeviceFilter = requestedDeviceFilter,
@@ -701,8 +711,14 @@ fun AuthenticatedCallSyncShell(
                 onClearSavedSearches = { vm.clearSavedSearches() },
                 onSaveFilterTag = { vm.saveFilterTag(it) },
                 onRemoveSavedFilterTag = { vm.removeSavedFilterTag(it) },
+                onToggleStar = { vm.toggleStarRecording(it) },
+                onToggleAutoDeleteAfter30Days = { vm.toggleAutoDeleteAfter30Days(it) },
+                onRunStorageCleanup = { vm.runManualStorageCleanup(it) },
+                onShareRecording = { vm.shareRecording(context, it) },
                 onTogglePlay = { vm.togglePlay(it) },
                 onSeekAudio = { vm.seekAudio(it) },
+                onSkipAudio = { vm.skipAudio(it) },
+                onCyclePlaybackSpeed = { vm.cyclePlaybackSpeed() },
                 onToggleSpeechBoost = { vm.toggleSpeechBoost() },
                 onUploadOne = { vm.uploadRecordingToWebsite(it) },
                 onUploadAllPending = { vm.uploadAllPending(it) },
