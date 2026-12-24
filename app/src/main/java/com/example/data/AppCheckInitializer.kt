@@ -17,6 +17,19 @@ private const val DEBUG_SECRET_KEY = "com.google.firebase.appcheck.debug.DEBUG_S
 object AppCheckInitializer {
   @Volatile private var configured = false
 
+  fun isFirebaseInitialized(context: Context): Boolean {
+    val appCtx = context.applicationContext
+    return try {
+      if (FirebaseApp.getApps(appCtx).isNotEmpty()) {
+        true
+      } else {
+        FirebaseApp.initializeApp(appCtx) != null && FirebaseApp.getApps(appCtx).isNotEmpty()
+      }
+    } catch (_: Exception) {
+      false
+    }
+  }
+
   fun configureAppCheck(context: Context, intent: Intent? = null) {
     val appCtx = context.applicationContext
     val debugToken = intent?.getStringExtra(DEBUG_TOKEN_EXTRA)
@@ -25,8 +38,9 @@ object AppCheckInitializer {
     synchronized(this) {
       if (configured && debugToken.isNullOrEmpty()) return
       try {
-        if (FirebaseApp.getApps(appCtx).isEmpty()) {
-          FirebaseApp.initializeApp(appCtx)
+        if (!isFirebaseInitialized(appCtx)) {
+          Log.w(TAG, "FirebaseApp not initialized (missing google-services.json?). Skipping App Check.")
+          return
         }
 
         if (BuildConfig.DEBUG) {

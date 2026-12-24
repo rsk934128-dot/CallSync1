@@ -52,19 +52,21 @@ class MainActivity : ComponentActivity() {
   }
 
   private fun handleAutoStartIntent(intent: Intent?) {
-    if (intent?.getStringExtra(SyncNotificationHelper.EXTRA_OPEN_TAB) ==
-      SyncNotificationHelper.TAB_RECORDINGS
-    ) {
-      intent.removeExtra(SyncNotificationHelper.EXTRA_OPEN_TAB)
-      openRecordingsNonce += 1
-    }
-    if (intent?.getBooleanExtra(CallRecorderService.EXTRA_AUTO_START_FROM_NOTIF, false) == true) {
-      intent.removeExtra(CallRecorderService.EXTRA_AUTO_START_FROM_NOTIF)
-      val phone = intent.getStringExtra(CallRecorderService.EXTRA_PHONE_NUMBER).orEmpty().ifBlank { "ডিফল্ট কল" }
-      val name = intent.getStringExtra(CallRecorderService.EXTRA_CONTACT_NAME).orEmpty()
-      val dir = CallDirection.safeValueOf(intent.getStringExtra(CallRecorderService.EXTRA_CALL_DIRECTION))
-      CallRecorderService.startRecording(this, phone, name, dir)
-    }
+    try {
+      if (intent?.getStringExtra(SyncNotificationHelper.EXTRA_OPEN_TAB) ==
+        SyncNotificationHelper.TAB_RECORDINGS
+      ) {
+        intent.removeExtra(SyncNotificationHelper.EXTRA_OPEN_TAB)
+        openRecordingsNonce += 1
+      }
+      if (intent?.getBooleanExtra(CallRecorderService.EXTRA_AUTO_START_FROM_NOTIF, false) == true) {
+        intent.removeExtra(CallRecorderService.EXTRA_AUTO_START_FROM_NOTIF)
+        val phone = intent.getStringExtra(CallRecorderService.EXTRA_PHONE_NUMBER).orEmpty().ifBlank { "ডিফল্ট কল" }
+        val name = intent.getStringExtra(CallRecorderService.EXTRA_CONTACT_NAME).orEmpty()
+        val dir = CallDirection.safeValueOf(intent.getStringExtra(CallRecorderService.EXTRA_CALL_DIRECTION))
+        CallRecorderService.startRecording(this, phone, name, dir)
+      }
+    } catch (_: Exception) {}
   }
 }
 
@@ -73,7 +75,17 @@ fun AppRoot(openRecordingsNonce: Int = 0) {
   val context = LocalContext.current
   val prefsStore = remember(context) { LocalPrefsStore(context) }
   var isAppLocked by remember { mutableStateOf(prefsStore.isAppLockReady()) }
-  var currentUser by remember { mutableStateOf(Firebase.auth.currentUser) }
+  val firebaseReady = remember(context) { AppCheckInitializer.isFirebaseInitialized(context) }
+  var currentUser by
+    remember(firebaseReady) {
+      mutableStateOf(
+        if (firebaseReady) {
+          runCatching { Firebase.auth.currentUser }.getOrNull()
+        } else {
+          null
+        }
+      )
+    }
 
   val lifecycleOwner = LocalLifecycleOwner.current
   DisposableEffect(lifecycleOwner, prefsStore) {
@@ -89,10 +101,15 @@ fun AppRoot(openRecordingsNonce: Int = 0) {
     onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
   }
 
-  DisposableEffect(Unit) {
-    val listener = FirebaseAuth.AuthStateListener { auth -> currentUser = auth.currentUser }
-    Firebase.auth.addAuthStateListener(listener)
-    onDispose { Firebase.auth.removeAuthStateListener(listener) }
+  DisposableEffect(firebaseReady) {
+    if (!firebaseReady) {
+      onDispose {}
+    } else {
+      val authInstance = runCatching { Firebase.auth }.getOrNull()
+      val listener = FirebaseAuth.AuthStateListener { auth -> currentUser = auth.currentUser }
+      authInstance?.addAuthStateListener(listener)
+      onDispose { authInstance?.removeAuthStateListener(listener) }
+    }
   }
 
   if (isAppLocked && prefsStore.isAppLockReady()) {
@@ -106,7 +123,13 @@ fun AppRoot(openRecordingsNonce: Int = 0) {
 
   val user = currentUser
   if (user == null) {
-    AuthScreen(onAuthSuccess = { currentUser = Firebase.auth.currentUser })
+    AuthScreen(
+      firebaseReady = firebaseReady,
+      onAuthSuccess = {
+        currentUser =
+          if (firebaseReady) runCatching { Firebase.auth.currentUser }.getOrNull() else null
+      },
+    )
   } else {
     key(user.uid) {
       AuthenticatedCallSyncShell(

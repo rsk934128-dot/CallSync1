@@ -6,6 +6,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import okhttp3.OkHttpClient
 import okhttp3.Request
+import org.json.JSONArray
 import org.json.JSONObject
 
 data class GitHubReleaseInfo(
@@ -16,6 +17,7 @@ data class GitHubReleaseInfo(
   val apkAssetName: String?,
   val apkDownloadUrl: String?,
   val updateAvailable: Boolean,
+  val isPrerelease: Boolean = false,
 )
 
 sealed interface GitHubUpdateUiState {
@@ -26,6 +28,8 @@ sealed interface GitHubUpdateUiState {
 }
 
 object GitHubUpdateChecker {
+  const val DEFAULT_REPO_SLUG = "rsk934128-dot/CallSync1"
+
   private val client: OkHttpClient by lazy {
     OkHttpClient.Builder()
       .connectTimeout(15, TimeUnit.SECONDS)
@@ -61,81 +65,113 @@ object GitHubUpdateChecker {
       val cleanSlug =
         normalizeRepoSlug(repoSlug)
           ?: return@withContext kotlin.Result.failure(
-            IllegalArgumentException("সঠিক GitHub রিপোজিটরি লিখুন (যেমন: username/callsync)")
+            IllegalArgumentException("সঠিক GitHub রিপোজিটরি লিখুন (যেমন: $DEFAULT_REPO_SLUG)")
           )
 
-      val url = "https://api.github.com/repos/$cleanSlug/releases/latest"
-      val request =
-        Request.Builder()
-          .url(url)
-          .header("Accept", "application/vnd.github+json")
-          .header("User-Agent", "CallSync-Android/${BuildConfig.VERSION_NAME}")
-          .get()
-          .build()
-
+      val latestResult = fetchReleaseJson("https://api.github.com/repos/$cleanSlug/releases/latest")
       try {
-        client.newCall(request).execute().use { response ->
-          if (response.code == 404) {
+        if (latestResult.code == 404) {
+          // Fall back to newest release (including rolling 'latest' prerelease APKs)
+          val listResult =
+            fetchReleaseJson("https://api.github.com/repos/$cleanSlug/releases?per_page=1")
+          if (listResult.code == 404 || listResult.body.isBlank()) {
             return@withContext kotlin.Result.failure(
-              IllegalStateException("রিপোজিটরিতে এখনো কোনো GitHub Release পাওয়া যায়নি (প্রথমে v1.0.1 ট্যাগ পুশ করুন বা প্রাইভেট হলে পাবলিক করুন)")
+              IllegalStateException("রিপোজিটরিতে এখনো কোনো GitHub Release পাওয়া যায়নি (প্রাইভেট হলে পাবলিক করুন বা একটি রিলিজ তৈরি করুন)")
             )
           }
-          if (!response.isSuccessful) {
+          if (!listResult.isSuccessful) {
             return@withContext kotlin.Result.failure(
-              IllegalStateException("GitHub থেকে তথ্য আনা যায়নি (HTTP ${response.code})")
+              IllegalStateException("GitHub থেকে তথ্য আনা যায়নি (HTTP ${listResult.code})")
             )
           }
-          val body = response.body?.string().orEmpty()
-          if (body.isBlank()) {
-            return@withContext kotlin.Result.failure(
-              IllegalStateException("GitHub থেকে খালি উত্তর পাওয়া গেছে")
+          val arr = JSONArray(listResult.body)
+          val firstObj = arr.optJSONObject(0)
+            ?: return@withContext kotlin.Result.failure(
+              IllegalStateException("রিপোজিটরিতে এখনো কোনো GitHub Release প্রকাশিত হয়নি")
             )
-          }
+          return@withContext kotlin.Result.success(parseReleaseInfo(firstObj, cleanSlug))
+        }
 
-          val json = JSONObject(body)
-          val tagName = json.optString("tag_name").trim()
-          val releaseName = json.optString("name").ifBlank { tagName }
-          val notes = json.optString("body").trim()
-          val htmlUrl =
-            json.optString("html_url").ifBlank { "https://github.com/$cleanSlug/releases" }
-
-          var apkName: String? = null
-          var apkUrl: String? = null
-          val assets = json.optJSONArray("assets")
-          if (assets != null) {
-            for (i in 0 until assets.length()) {
-              val asset = assets.optJSONObject(i) ?: continue
-              val name = asset.optString("name")
-              val dl = asset.optString("browser_download_url")
-              if (name.endsWith(".apk", ignoreCase = true) && dl.isNotBlank()) {
-                // Prefer release-signed APK if both exist
-                if (apkName == null || name.contains("release", ignoreCase = true)) {
-                  apkName = name
-                  apkUrl = dl
-                }
-              }
-            }
-          }
-
-          val isNewer = compareVersions(tagName, BuildConfig.VERSION_NAME) > 0
-          kotlin.Result.success(
-            GitHubReleaseInfo(
-              tagName = tagName,
-              releaseName = releaseName,
-              notes = notes,
-              htmlUrl = htmlUrl,
-              apkAssetName = apkName,
-              apkDownloadUrl = apkUrl,
-              updateAvailable = isNewer,
-            )
+        if (!latestResult.isSuccessful) {
+          return@withContext kotlin.Result.failure(
+            IllegalStateException("GitHub থেকে তথ্য আনা যায়নি (HTTP ${latestResult.code})")
           )
         }
+        if (latestResult.body.isBlank()) {
+          return@withContext kotlin.Result.failure(
+            IllegalStateException("GitHub থেকে খালি উত্তর পাওয়া গেছে")
+          )
+        }
+        kotlin.Result.success(parseReleaseInfo(JSONObject(latestResult.body), cleanSlug))
       } catch (e: Exception) {
         kotlin.Result.failure(
           IllegalStateException("ইন্টারনেট বা GitHub সংযোগে সমস্যা: ${e.localizedMessage ?: "পুনরায় চেষ্টা করুন"}")
         )
       }
     }
+
+  private data class HttpFetchOutcome(
+    val code: Int,
+    val isSuccessful: Boolean,
+    val body: String,
+  )
+
+  private fun fetchReleaseJson(url: String): HttpFetchOutcome {
+    val request =
+      Request.Builder()
+        .url(url)
+        .header("Accept", "application/vnd.github+json")
+        .header("User-Agent", "CallSync-Android/${BuildConfig.VERSION_NAME}")
+        .get()
+        .build()
+    client.newCall(request).execute().use { response ->
+      return HttpFetchOutcome(
+        code = response.code,
+        isSuccessful = response.isSuccessful,
+        body = response.body?.string().orEmpty(),
+      )
+    }
+  }
+
+  private fun parseReleaseInfo(json: JSONObject, cleanSlug: String): GitHubReleaseInfo {
+    val tagName = json.optString("tag_name").trim()
+    val releaseName = json.optString("name").ifBlank { tagName }
+    val notes = json.optString("body").trim()
+    val isPrerelease = json.optBoolean("prerelease", false)
+    val htmlUrl =
+      json.optString("html_url").ifBlank { "https://github.com/$cleanSlug/releases" }
+
+    var apkName: String? = null
+    var apkUrl: String? = null
+    val assets = json.optJSONArray("assets")
+    if (assets != null) {
+      for (i in 0 until assets.length()) {
+        val asset = assets.optJSONObject(i) ?: continue
+        val name = asset.optString("name")
+        val dl = asset.optString("browser_download_url")
+        if (name.endsWith(".apk", ignoreCase = true) && dl.isNotBlank()) {
+          if (apkName == null || name.contains("release", ignoreCase = true)) {
+            apkName = name
+            apkUrl = dl
+          }
+        }
+      }
+    }
+
+    val isNewer =
+      if (tagName.equals("latest", ignoreCase = true)) true
+      else compareVersions(tagName, BuildConfig.VERSION_NAME) > 0
+    return GitHubReleaseInfo(
+      tagName = tagName,
+      releaseName = releaseName,
+      notes = notes,
+      htmlUrl = htmlUrl,
+      apkAssetName = apkName,
+      apkDownloadUrl = apkUrl,
+      updateAvailable = isNewer,
+      isPrerelease = isPrerelease,
+    )
+  }
 
   internal fun compareVersions(remoteTag: String, currentVersion: String): Int {
     val remoteParts = parseNumericParts(remoteTag)

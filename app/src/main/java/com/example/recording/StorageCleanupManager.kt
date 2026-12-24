@@ -164,6 +164,21 @@ object StorageCleanupManager {
 
     // Clear stale temporary shared audio exports (>24h).
     AudioShareHelper.pruneOldSharedFiles(context)
+
+    // Prune orphaned .tmp files older than 24h created during interrupted atomic writes.
+    val tmpCutoffMs = nowEpochMs - DAY_MS
+    try {
+      context.applicationContext.filesDir.listFiles()?.forEach { file ->
+        if (file.isFile && file.name.endsWith(".tmp") && file.lastModified() in 1L..tmpCutoffMs) {
+          val bytes = file.length()
+          if (file.delete()) {
+            deletedCount += 1
+            freedBytes += bytes
+          }
+        }
+      }
+    } catch (_: Exception) {}
+
     prefs.lastAutoCleanupEpochMs = nowEpochMs
     return StorageCleanupResult(deletedCount = deletedCount, freedBytes = freedBytes)
   }

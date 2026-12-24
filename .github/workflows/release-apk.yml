@@ -169,6 +169,7 @@ jobs:
           fi
 
       - name: Prepare optional google-services.json from secret
+        id: gservices
         env:
           GOOGLE_SERVICES_JSON: ${{ secrets.GOOGLE_SERVICES_JSON }}
         run: |
@@ -180,8 +181,11 @@ jobs:
               printf "%s" "${GOOGLE_SERVICES_JSON}" | tr -d '\n\r ' | base64 --decode > app/google-services.json
             fi
           fi
-          if [[ ! -f "app/google-services.json" ]]; then
-            echo "::warning::app/google-services.json is missing. APK will compile, but Google Sign-In & Firebase sync require adding GOOGLE_SERVICES_JSON to GitHub Secrets or committing app/google-services.json."
+          if [[ -f "app/google-services.json" ]]; then
+            echo "has_google_services=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "has_google_services=false" >> "$GITHUB_OUTPUT"
+            echo "::warning::app/google-services.json is missing. Add GOOGLE_SERVICES_JSON to GitHub Secrets or commit app/google-services.json for Google Sign-In and Firebase cloud sync."
           fi
 
       - name: Build Release APK
@@ -249,6 +253,8 @@ jobs:
 
             - ফাইল: `${{ steps.pkg.outputs.apk_file }}` (${{ steps.pkg.outputs.apk_size }})
             - কমিট: `${{ github.sha }}`
+            - Firebase Config (`google-services.json`): `${{ steps.gservices.outputs.has_google_services }}`
+            ${{ steps.gservices.outputs.has_google_services == 'false' && '> **সতর্কতা:** এই APK-তে `google-services.json` নেই। Google Sign-In ও ক্লাউড সিঙ্ক চালু করতে GitHub Secrets-এ `GOOGLE_SERVICES_JSON` যোগ করে আবার বিল্ড করুন।' || '' }}
 
             ### ইনস্টলেশন ও যাচাই
             - নিচের `.apk` ফাইলটি ডাউনলোড করে Android ডিভাইসে ইনস্টল করুন।
@@ -264,5 +270,10 @@ jobs:
             echo "- **Release:** [${{ steps.meta.outputs.release_name }}](${{ github.server_url }}/${{ github.repository }}/releases/tag/${{ steps.meta.outputs.tag_name }})"
             echo "- **APK:** \`${{ steps.pkg.outputs.apk_file }}\` (${{ steps.pkg.outputs.apk_size }})"
             echo "- **Build mode:** \`${{ steps.meta.outputs.build_mode }}\`"
+            echo "- **Firebase config (\`google-services.json\`):** \`${{ steps.gservices.outputs.has_google_services }}\`"
+            if [[ "${{ steps.gservices.outputs.has_google_services }}" != "true" ]]; then
+              echo ""
+              echo "> **Warning:** \`app/google-services.json\` was not found. Add \`GOOGLE_SERVICES_JSON\` in GitHub Secrets so Google Sign-In & Firebase work."
+            fi
             echo "- **Download:** Open the **Releases** tab (or scroll down to **Artifacts** on this run)."
           } >> "$GITHUB_STEP_SUMMARY"

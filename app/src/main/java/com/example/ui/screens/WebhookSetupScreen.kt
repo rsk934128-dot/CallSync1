@@ -663,7 +663,7 @@ fun WebhookSetupScreen(
             value = repoInput,
             onValueChange = { repoInput = it },
             label = { Text("GitHub রিপোজিটরি (owner/repo বা URL)") },
-            placeholder = { Text("username/callsync") },
+            placeholder = { Text("rsk934128-dot/CallSync1") },
             singleLine = true,
             textStyle = MaterialTheme.typography.bodyMedium.copy(fontFamily = MonoFontFamily),
             modifier = Modifier.fillMaxWidth().testTag("github_repo_input"),

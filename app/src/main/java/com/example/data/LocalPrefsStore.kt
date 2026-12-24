@@ -126,7 +126,9 @@ class LocalPrefsStore(context: Context) {
     set(value) = prefs.edit().putBoolean(KEY_APP_LOCK_BIOMETRIC, value).apply()
 
   var githubRepoSlug: String
-    get() = prefs.getString(KEY_GITHUB_REPO, "") ?: ""
+    get() =
+      prefs.getString(KEY_GITHUB_REPO, "")?.trim().takeUnless { it.isNullOrBlank() }
+        ?: GitHubUpdateChecker.DEFAULT_REPO_SLUG
     set(value) = prefs.edit().putString(KEY_GITHUB_REPO, value.trim()).apply()
 
   var hasAutoPromptedPermissions: Boolean

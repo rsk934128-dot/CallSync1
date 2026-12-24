@@ -116,7 +116,8 @@ class CallMonitorService : Service() {
     val shouldListenSyncAlerts =
       prefs.notifyOnWebsiteSync &&
         SyncNotificationHelper.hasNotificationPermission(this) &&
-        Firebase.auth.currentUser != null
+        AppCheckInitializer.isFirebaseInitialized(this) &&
+        runCatching { Firebase.auth.currentUser != null }.getOrDefault(false)
 
     if (!shouldMonitorCalls && !shouldWatchFolder && !hasPendingOffline && !shouldListenSyncAlerts) {
       RecorderStateHolder.setMonitorActive(false)
@@ -819,7 +820,8 @@ class CallMonitorService : Service() {
       val shouldListenSyncAlerts =
         prefs.notifyOnWebsiteSync &&
           SyncNotificationHelper.hasNotificationPermission(appCtx) &&
-          Firebase.auth.currentUser != null
+          AppCheckInitializer.isFirebaseInitialized(appCtx) &&
+          runCatching { Firebase.auth.currentUser != null }.getOrDefault(false)
 
       if (!shouldMonitorCalls && !shouldWatchFolder && !hasPendingOffline && !shouldListenSyncAlerts) return
 

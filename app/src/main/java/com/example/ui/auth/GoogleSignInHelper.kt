@@ -15,6 +15,7 @@ import com.google.android.libraries.identity.googleid.GetGoogleIdOption
 import com.google.android.libraries.identity.googleid.GetSignInWithGoogleOption
 import com.google.android.libraries.identity.googleid.GoogleIdTokenCredential
 import com.google.android.libraries.identity.googleid.GoogleIdTokenCredential.Companion.TYPE_GOOGLE_ID_TOKEN_CREDENTIAL
+import com.example.data.AppCheckInitializer
 import com.google.firebase.Firebase
 import com.google.firebase.auth.GoogleAuthProvider
 import com.google.firebase.auth.auth
@@ -76,7 +77,11 @@ fun attemptAutoSignIn(
   onUnauthenticated: () -> Unit,
   scope: CoroutineScope,
 ) {
-  if (Firebase.auth.currentUser != null) {
+  if (!AppCheckInitializer.isFirebaseInitialized(context)) {
+    onUnauthenticated()
+    return
+  }
+  if (runCatching { Firebase.auth.currentUser != null }.getOrDefault(false)) {
     onAuthSuccess()
     return
   }
@@ -117,6 +122,10 @@ fun onGoogleSignInClicked(
   scope: CoroutineScope,
   onAuthCancelled: () -> Unit = {},
 ) {
+  if (!AppCheckInitializer.isFirebaseInitialized(context)) {
+    onAuthError("এই APK-তে Firebase কনফিগারেশন (google-services.json) যুক্ত করা হয়নি। GitHub Secrets-এ GOOGLE_SERVICES_JSON যোগ করে আবার বিল্ড করুন।")
+    return
+  }
   val clientId =
     resolveDefaultWebClientId(context)
       ?: run {

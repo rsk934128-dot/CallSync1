@@ -75,23 +75,36 @@ import com.example.ui.theme.SlateBorder
 import com.example.ui.theme.SlateCard
 
 @Composable
-fun AuthScreen(onAuthSuccess: () -> Unit) {
+fun AuthScreen(
+  firebaseReady: Boolean = true,
+  onAuthSuccess: () -> Unit,
+) {
   val context = LocalContext.current
   val scope = rememberCoroutineScope()
   val credentialManager = remember(context) { CredentialManager.create(context) }
   val appSha1 = remember(context) { getAppSigningSha1(context) }
 
   var isLoading by remember { mutableStateOf(false) }
-  var errorMessage by remember { mutableStateOf<String?>(null) }
-
-  LaunchedEffect(Unit) {
-    attemptAutoSignIn(
-      context = context,
-      credentialManager = credentialManager,
-      onAuthSuccess = onAuthSuccess,
-      onUnauthenticated = {},
-      scope = scope,
+  var errorMessage by remember(firebaseReady) {
+    mutableStateOf<String?>(
+      if (!firebaseReady) {
+        "এই APK-তে Firebase কনফিগারেশন (google-services.json) পাওয়া যায়নি। GitHub রিপোজিটরির Settings → Secrets → Actions-এ GOOGLE_SERVICES_JSON যোগ করে অথবা AI Studio থেকে আবার সিঙ্ক করে নতুন APK বিল্ড করুন।"
+      } else {
+        null
+      }
     )
+  }
+
+  LaunchedEffect(firebaseReady) {
+    if (firebaseReady) {
+      attemptAutoSignIn(
+        context = context,
+        credentialManager = credentialManager,
+        onAuthSuccess = onAuthSuccess,
+        onUnauthenticated = {},
+        scope = scope,
+      )
+    }
   }
 
   Box(
@@ -282,7 +295,7 @@ fun AuthScreen(onAuthSuccess: () -> Unit) {
             },
           )
         },
-        enabled = !isLoading,
+        enabled = !isLoading && firebaseReady,
         modifier =
           Modifier.fillMaxWidth()
             .height(56.dp)
