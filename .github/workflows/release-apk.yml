@@ -153,7 +153,15 @@ jobs:
           GOOGLE_SERVICES_JSON: ${{ secrets.GOOGLE_SERVICES_JSON }}
         run: |
           if [[ -n "${GOOGLE_SERVICES_JSON}" && ! -f "app/google-services.json" ]]; then
-            printf "%s" "${GOOGLE_SERVICES_JSON}" > app/google-services.json
+            trimmed="$(printf "%s" "${GOOGLE_SERVICES_JSON}" | tr -d '\r' | sed 's/^[[:space:]]*//')"
+            if [[ "${trimmed}" == \{* ]]; then
+              printf "%s" "${GOOGLE_SERVICES_JSON}" > app/google-services.json
+            else
+              printf "%s" "${GOOGLE_SERVICES_JSON}" | tr -d '\n\r ' | base64 --decode > app/google-services.json
+            fi
+          fi
+          if [[ ! -f "app/google-services.json" ]]; then
+            echo "::warning::app/google-services.json is missing. APK will compile, but Google Sign-In & Firebase sync require adding GOOGLE_SERVICES_JSON to GitHub Secrets or committing app/google-services.json."
           fi
 
       - name: Build Release APK
