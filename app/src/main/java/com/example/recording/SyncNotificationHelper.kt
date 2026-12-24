@@ -1,0 +1,325 @@
+package com.example.recording
+
+import android.Manifest
+import android.app.Notification
+import android.app.NotificationChannel
+import android.app.NotificationManager
+import android.app.PendingIntent
+import android.content.Context
+import android.content.Intent
+import android.content.pm.PackageManager
+import android.net.Uri
+import android.os.Build
+import androidx.core.app.NotificationCompat
+import androidx.core.content.ContextCompat
+import com.example.MainActivity
+import com.example.R
+import com.example.data.LocalPrefsStore
+import com.example.model.CallDirection
+import java.util.Locale
+
+/**
+ * Posts rich, styled Android notifications when call recordings reach the Cloud Vault / Website,
+ * even when the CallSync UI app is closed (triggered from background CallMonitorService or
+ * PendingCloudUploadManager).
+ */
+object SyncNotificationHelper {
+  const val SYNC_CHANNEL_ID = "callsync_website_sync_channel"
+  const val EXTRA_OPEN_TAB = "extra_open_tab"
+  const val EXTRA_RECORDING_ID = "extra_recording_id"
+  const val TAB_RECORDINGS = "recordings"
+
+  private const val DEFAULT_WEBSITE_VAULT_URL = "https://callsync-ten.vercel.app/#cloud-vault"
+  private const val EMERALD_ACCENT_ARGB = 0xFF10B981.toInt()
+  private const val BATCH_NOTIFICATION_ID = 5001
+  private const val TEST_NOTIFICATION_ID = 5002
+  private const val TEST_BATCH_NOTIFICATION_ID = 5003
+
+  fun hasNotificationPermission(context: Context): Boolean {
+    return Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU ||
+      ContextCompat.checkSelfPermission(context, Manifest.permission.POST_NOTIFICATIONS) ==
+        PackageManager.PERMISSION_GRANTED
+  }
+
+  fun ensureSyncChannel(context: Context) {
+    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+      val manager = context.getSystemService(NotificationManager::class.java) ?: return
+      val existing = manager.getNotificationChannel(SYNC_CHANNEL_ID)
+      if (existing != null) return
+
+      val channel =
+        NotificationChannel(
+            SYNC_CHANNEL_ID,
+            context.getString(R.string.notification_sync_channel_name),
+            NotificationManager.IMPORTANCE_HIGH,
+          )
+          .apply {
+            description = context.getString(R.string.notification_sync_channel_desc)
+            enableLights(true)
+            lightColor = EMERALD_ACCENT_ARGB
+            enableVibration(true)
+            vibrationPattern = longArrayOf(0L, 140L, 80L, 180L)
+            setShowBadge(true)
+            lockscreenVisibility = Notification.VISIBILITY_PUBLIC
+          }
+      manager.createNotificationChannel(channel)
+    }
+  }
+
+  fun notifyRecordingReachedWebsite(
+    context: Context,
+    recordingId: String,
+    contactName: String,
+    phoneNumber: String,
+    callDirection: String,
+    durationSeconds: Long,
+    deviceName: String,
+    viaWebhook: Boolean,
+  ) {
+    if (recordingId.isBlank()) return
+    val appCtx = context.applicationContext
+    val prefs = LocalPrefsStore(appCtx)
+    if (!prefs.notifyOnWebsiteSync) return
+    if (!hasNotificationPermission(appCtx)) return
+    if (prefs.hasNotifiedRecordingId(recordingId)) return
+
+    prefs.markRecordingIdNotified(recordingId)
+    ensureSyncChannel(appCtx)
+    val manager = appCtx.getSystemService(NotificationManager::class.java) ?: return
+
+    val title =
+      if (viaWebhook) "ওয়েবসাইটে নতুন রেকর্ড পৌঁছেছে ✓"
+      else "ক্লাউড ভল্টে নতুন রেকর্ড পৌঁছেছে ✓"
+
+    val cleanContact = contactName.trim()
+    val cleanPhone = phoneNumber.trim()
+    val callerSummary =
+      when {
+        cleanContact.isNotEmpty() && cleanPhone.isNotEmpty() && cleanContact != cleanPhone ->
+          "$cleanContact ($cleanPhone)"
+        cleanContact.isNotEmpty() -> cleanContact
+        cleanPhone.isNotEmpty() -> cleanPhone
+        else -> "অজানা নম্বর"
+      }
+
+    val dirLabel = CallDirection.safeValueOf(callDirection).labelBn
+    val durationLabel = formatDuration(durationSeconds)
+    val devLabel = deviceName.trim().ifBlank { DeviceIdentityManager.getDeviceName(appCtx) }
+
+    val shortText = "$callerSummary • $durationLabel • ওয়েব ভল্টে প্রস্তুত"
+    val expandedText =
+      "$callerSummary • $dirLabel ($durationLabel)\nডিভাইস: $devLabel\nওয়েবসাইট ও ক্লাউড ভল্টে শুনতে বা Excel/CSV এক্সপোর্ট করতে ট্যাপ করুন।"
+
+    val notifId = 5100 + (recordingId.hashCode() and 0x0FFF)
+    val builder =
+      buildStyledBuilder(
+        context = appCtx,
+        title = title,
+        shortText = shortText,
+        expandedText = expandedText,
+        recordingId = recordingId,
+        requestCodeBase = notifId,
+        webhookUrl = prefs.webhookUrl,
+      )
+    manager.notify(notifId, builder.build())
+  }
+
+  fun notifyBatchUploadedToWebsite(
+    context: Context,
+    recordingIds: List<String>,
+    latestCallerLabel: String,
+    viaWebhook: Boolean,
+    batchId: String = "",
+    totalDurationSeconds: Long = 0L,
+    sourceDeviceName: String = "",
+    targetDeviceCount: Int = 0,
+  ) {
+    if (recordingIds.isEmpty() && batchId.isBlank()) return
+    val appCtx = context.applicationContext
+    val prefs = LocalPrefsStore(appCtx)
+    val batchDedupKey = batchId.trim().takeIf { it.isNotBlank() }?.let { "batch_$it" }
+    if (batchDedupKey != null && prefs.hasNotifiedRecordingId(batchDedupKey)) return
+
+    if (batchDedupKey != null) {
+      prefs.markRecordingIdNotified(batchDedupKey)
+    }
+    recordingIds.forEach { recId ->
+      if (recId.isNotBlank()) prefs.markRecordingIdNotified(recId)
+    }
+    if (!prefs.notifyOnWebsiteSync) return
+    if (!hasNotificationPermission(appCtx)) return
+
+    ensureSyncChannel(appCtx)
+    val manager = appCtx.getSystemService(NotificationManager::class.java) ?: return
+
+    val count = maxOf(recordingIds.size, 1)
+    val title =
+      if (viaWebhook) "${count}টি নতুন রেকর্ড ওয়েবসাইটে পৌঁছেছে ✓"
+      else "${count}টি নতুন রেকর্ড ক্লাউড ভল্টে পৌঁছেছে ✓"
+    val durPart =
+      if (totalDurationSeconds > 0L) " • মোট সময়: ${formatDuration(totalDurationSeconds)}"
+      else ""
+    val devPart =
+      sourceDeviceName.trim().takeIf { it.isNotBlank() }?.let { "\nডিভাইস: $it" } ?: ""
+    val deviceReachPart =
+      if (targetDeviceCount > 1) "\nক্লাউড ভল্টের ${targetDeviceCount}টি সংযুক্ত ডিভাইসে সিঙ্ক হয়েছে ✓"
+      else ""
+    val callerText = latestCallerLabel.trim().ifBlank { "কল রেকর্ডিং" }
+    val shortText = "সর্বশেষ: $callerText$durPart • ওয়েবসাইটে সিঙ্ক হয়েছে"
+    val expandedText =
+      "অফলাইন বা ব্যাকগ্রাউন্ডে থাকা মোট ${count}টি কল রেকর্ডিং সফলভাবে ওয়েবসাইটে পৌঁছেছে।\nসর্বশেষ কল: $callerText$durPart$devPart$deviceReachPart"
+
+    val notifId =
+      if (batchId.isNotBlank()) BATCH_NOTIFICATION_ID + (batchId.hashCode() and 0x0FFF)
+      else BATCH_NOTIFICATION_ID
+
+    val builder =
+      buildStyledBuilder(
+        context = appCtx,
+        title = title,
+        shortText = shortText,
+        expandedText = expandedText,
+        recordingId = recordingIds.lastOrNull().orEmpty(),
+        requestCodeBase = notifId,
+        webhookUrl = prefs.webhookUrl,
+      )
+    manager.notify(notifId, builder.build())
+  }
+
+  fun sendTestSyncNotification(context: Context): Boolean {
+    val appCtx = context.applicationContext
+    if (!hasNotificationPermission(appCtx)) return false
+    val prefs = LocalPrefsStore(appCtx)
+    ensureSyncChannel(appCtx)
+    val manager = appCtx.getSystemService(NotificationManager::class.java) ?: return false
+
+    val builder =
+      buildStyledBuilder(
+        context = appCtx,
+        title = "CallSync ওয়েবসাইট নোটিফিকেশন সক্রিয় ✓",
+        shortText = "অ্যাপ বন্ধ থাকলেও নতুন রেকর্ড ওয়েবসাইটে পৌঁছালে নোটিফিকেশন আসবে",
+        expandedText =
+          "আপনার কল রেকর্ডিং ওয়েবসাইটে পৌঁছানোর সাথে সাথেই লক-স্ক্রিন ও স্ট্যাটাস বারে এভাবে রিয়েল-টাইম নোটিফিকেশন দেখাবে।",
+        recordingId = "",
+        requestCodeBase = TEST_NOTIFICATION_ID,
+        webhookUrl = prefs.webhookUrl,
+      )
+    manager.notify(TEST_NOTIFICATION_ID, builder.build())
+    return true
+  }
+
+  fun sendTestBatchSyncNotification(
+    context: Context,
+    connectedDeviceCount: Int,
+  ): Boolean {
+    val appCtx = context.applicationContext
+    if (!hasNotificationPermission(appCtx)) return false
+    val prefs = LocalPrefsStore(appCtx)
+    ensureSyncChannel(appCtx)
+    val manager = appCtx.getSystemService(NotificationManager::class.java) ?: return false
+
+    val deviceScope =
+      if (connectedDeviceCount > 0) {
+        "ক্লাউড ভল্টের ${connectedDeviceCount}টি সংযুক্ত ডিভাইস ও ব্রাউজারে ব্যাচ পুশ পাঠানো হয়েছে ✓"
+      } else {
+        "ক্লাউড ভল্টের সব সংযুক্ত ডিভাইস ও ব্রাউজারে ব্যাচ পুশ পাঠানো হয়েছে ✓"
+      }
+
+    val builder =
+      buildStyledBuilder(
+        context = appCtx,
+        title = "CallSync ব্যাচ পুশ সক্রিয় (২+ রেকর্ডিং সিঙ্ক) ✓",
+        shortText = deviceScope,
+        expandedText =
+          "অফলাইন বা একসাথে একাধিক রেকর্ডিং সিঙ্ক হলে আলাদা আলাদা অ্যালার্ট না পাঠিয়ে সব ডিভাইসে এভাবে একটি সম্মিলিত ব্যাচ নোটিফিকেশন পাঠানো হবে।\n$deviceScope",
+        recordingId = "",
+        requestCodeBase = TEST_BATCH_NOTIFICATION_ID,
+        webhookUrl = prefs.webhookUrl,
+      )
+    manager.notify(TEST_BATCH_NOTIFICATION_ID, builder.build())
+    return true
+  }
+
+  private fun buildStyledBuilder(
+    context: Context,
+    title: String,
+    shortText: String,
+    expandedText: String,
+    recordingId: String,
+    requestCodeBase: Int,
+    webhookUrl: String,
+  ): NotificationCompat.Builder {
+    val openAppIntent =
+      Intent(context, MainActivity::class.java).apply {
+        flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP
+        putExtra(EXTRA_OPEN_TAB, TAB_RECORDINGS)
+        if (recordingId.isNotBlank()) {
+          putExtra(EXTRA_RECORDING_ID, recordingId)
+        }
+      }
+    val openAppPending =
+      PendingIntent.getActivity(
+        context,
+        requestCodeBase,
+        openAppIntent,
+        PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
+      )
+
+    val vaultUrl = resolveWebsiteVaultUrl(webhookUrl)
+    val openWebIntent =
+      Intent(Intent.ACTION_VIEW, Uri.parse(vaultUrl)).apply {
+        addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+      }
+    val openWebPending =
+      PendingIntent.getActivity(
+        context,
+        requestCodeBase + 10000,
+        openWebIntent,
+        PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
+      )
+
+    return NotificationCompat.Builder(context, SYNC_CHANNEL_ID)
+      .setSmallIcon(android.R.drawable.stat_sys_upload_done)
+      .setColor(EMERALD_ACCENT_ARGB)
+      .setContentTitle(title)
+      .setContentText(shortText)
+      .setStyle(NotificationCompat.BigTextStyle().bigText(expandedText).setBigContentTitle(title))
+      .setPriority(NotificationCompat.PRIORITY_HIGH)
+      .setCategory(NotificationCompat.CATEGORY_STATUS)
+      .setVisibility(NotificationCompat.VISIBILITY_PUBLIC)
+      .setAutoCancel(true)
+      .setContentIntent(openAppPending)
+      .addAction(android.R.drawable.ic_menu_view, "ওয়েব ভল্ট খুলুন", openWebPending)
+  }
+
+  fun resolveWebsiteVaultUrl(webhookUrl: String): String {
+    val trimmed = webhookUrl.trim()
+    if (trimmed.startsWith("https://") || trimmed.startsWith("http://")) {
+      return try {
+        val uri = Uri.parse(trimmed)
+        val scheme = uri.scheme
+        val authority = uri.encodedAuthority
+        if (!scheme.isNullOrBlank() && !authority.isNullOrBlank()) {
+          "$scheme://$authority/#cloud-vault"
+        } else {
+          DEFAULT_WEBSITE_VAULT_URL
+        }
+      } catch (_: Exception) {
+        DEFAULT_WEBSITE_VAULT_URL
+      }
+    }
+    return DEFAULT_WEBSITE_VAULT_URL
+  }
+
+  private fun formatDuration(seconds: Long): String {
+    val total = seconds.coerceAtLeast(0L)
+    val hrs = total / 3600L
+    val mins = (total % 3600L) / 60L
+    val secs = total % 60L
+    return if (hrs > 0L) {
+      String.format(Locale.US, "%d:%02d:%02d", hrs, mins, secs)
+    } else {
+      String.format(Locale.US, "%02d:%02d", mins, secs)
+    }
+  }
+}

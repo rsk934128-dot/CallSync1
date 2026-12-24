@@ -1,0 +1,193 @@
+name: Build & Release CallSync APK
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      release_tag:
+        description: "Optional release tag (e.g. v1.0.0) to publish a GitHub Release"
+        required: false
+        type: string
+        default: ""
+      build_type:
+        description: "Build type (auto uses release when keystore secrets are set)"
+        required: false
+        type: choice
+        options:
+          - auto
+          - release
+          - debug
+        default: auto
+
+permissions:
+  contents: write
+
+jobs:
+  build-apk:
+    name: Build Android APK
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - name: Set up Gradle
+        uses: gradle/actions/setup-gradle@v4
+
+      - name: Set up Android SDK
+        uses: android-actions/setup-android@v3
+
+      - name: Ensure gradlew is executable
+        run: chmod +x gradlew
+
+      - name: Determine version label and build mode
+        id: meta
+        env:
+          INPUT_TAG: ${{ inputs.release_tag }}
+          INPUT_BUILD_TYPE: ${{ inputs.build_type }}
+          HAS_KEYSTORE: ${{ secrets.KEYSTORE_BASE64 != '' }}
+          HAS_STORE_PASS: ${{ secrets.STORE_PASSWORD != '' }}
+          HAS_KEY_PASS: ${{ secrets.KEY_PASSWORD != '' }}
+        run: |
+          if [[ "${GITHUB_REF}" == refs/tags/* ]]; then
+            TAG_NAME="${GITHUB_REF_NAME}"
+            CREATE_RELEASE="true"
+          elif [[ -n "${INPUT_TAG}" ]]; then
+            TAG_NAME="${INPUT_TAG}"
+            CREATE_RELEASE="true"
+          else
+            TAG_NAME="build-${GITHUB_RUN_NUMBER}"
+            CREATE_RELEASE="false"
+          fi
+
+          if [[ "${INPUT_BUILD_TYPE}" == "debug" ]]; then
+            MODE="debug"
+          elif [[ "${INPUT_BUILD_TYPE}" == "release" ]]; then
+            MODE="release"
+          elif [[ "${HAS_KEYSTORE}" == "true" && "${HAS_STORE_PASS}" == "true" && "${HAS_KEY_PASS}" == "true" ]]; then
+            MODE="release"
+          else
+            MODE="debug"
+          fi
+
+          echo "tag_name=${TAG_NAME}" >> "$GITHUB_OUTPUT"
+          echo "create_release=${CREATE_RELEASE}" >> "$GITHUB_OUTPUT"
+          echo "build_mode=${MODE}" >> "$GITHUB_OUTPUT"
+          echo "Resolved tag=${TAG_NAME}, mode=${MODE}, create_release=${CREATE_RELEASE}"
+
+      - name: Verify release signing secrets
+        if: steps.meta.outputs.build_mode == 'release'
+        env:
+          KEYSTORE_BASE64: ${{ secrets.KEYSTORE_BASE64 }}
+          STORE_PASSWORD: ${{ secrets.STORE_PASSWORD }}
+          KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
+        run: |
+          if [[ -z "${KEYSTORE_BASE64}" || -z "${STORE_PASSWORD}" || -z "${KEY_PASSWORD}" ]]; then
+            echo "::error::Release build requires KEYSTORE_BASE64, STORE_PASSWORD, and KEY_PASSWORD GitHub Secrets."
+            exit 1
+          fi
+
+      - name: Prepare optional release keystore
+        if: steps.meta.outputs.build_mode == 'release'
+        env:
+          KEYSTORE_BASE64: ${{ secrets.KEYSTORE_BASE64 }}
+        run: |
+          echo "${KEYSTORE_BASE64}" | tr -d '\n\r ' | base64 --decode > "${GITHUB_WORKSPACE}/my-upload-key.jks"
+          echo "KEYSTORE_PATH=${GITHUB_WORKSPACE}/my-upload-key.jks" >> "$GITHUB_ENV"
+
+      - name: Prepare debug keystore for debug APK
+        if: steps.meta.outputs.build_mode == 'debug'
+        run: |
+          if [[ -f "${GITHUB_WORKSPACE}/debug.keystore.base64" ]]; then
+            tr -d '\n\r ' < "${GITHUB_WORKSPACE}/debug.keystore.base64" | base64 --decode > "${GITHUB_WORKSPACE}/debug.keystore"
+          elif [[ ! -f "${GITHUB_WORKSPACE}/debug.keystore" ]]; then
+            keytool -genkeypair -v \
+              -keystore "${GITHUB_WORKSPACE}/debug.keystore" \
+              -storepass android -alias androiddebugkey -keypass android \
+              -keyalg RSA -keysize 2048 -validity 10000 \
+              -dname "CN=Android Debug,O=Android,C=US"
+          fi
+
+      - name: Prepare optional google-services.json from secret
+        env:
+          GOOGLE_SERVICES_JSON: ${{ secrets.GOOGLE_SERVICES_JSON }}
+        run: |
+          if [[ -n "${GOOGLE_SERVICES_JSON}" && ! -f "app/google-services.json" ]]; then
+            printf "%s" "${GOOGLE_SERVICES_JSON}" > app/google-services.json
+          fi
+
+      - name: Build Release APK
+        if: steps.meta.outputs.build_mode == 'release'
+        env:
+          STORE_PASSWORD: ${{ secrets.STORE_PASSWORD }}
+          KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
+        run: ./gradlew :app:assembleRelease --no-daemon
+
+      - name: Build Debug APK
+        if: steps.meta.outputs.build_mode == 'debug'
+        run: ./gradlew :app:assembleDebug --no-daemon
+
+      - name: Package APK and SHA-256 checksum
+        id: pkg
+        run: |
+          mkdir -p release-artifacts
+          TAG="${{ steps.meta.outputs.tag_name }}"
+          MODE="${{ steps.meta.outputs.build_mode }}"
+          if [[ "${MODE}" == "release" ]]; then
+            SRC="app/build/outputs/apk/release/app-release.apk"
+            DEST="release-artifacts/CallSync-${TAG}-release.apk"
+          else
+            SRC="app/build/outputs/apk/debug/app-debug.apk"
+            DEST="release-artifacts/CallSync-${TAG}-debug.apk"
+          fi
+
+          if [[ ! -f "${SRC}" ]]; then
+            echo "::error::Expected APK not found at ${SRC}"
+            exit 1
+          fi
+
+          cp "${SRC}" "${DEST}"
+          sha256sum "${DEST}" | awk '{print $1 "  " $2}' | sed 's|release-artifacts/||' > "${DEST}.sha256"
+          echo "apk_file=$(basename "${DEST}")" >> "$GITHUB_OUTPUT"
+          echo "apk_path=${DEST}" >> "$GITHUB_OUTPUT"
+          ls -lh release-artifacts/
+
+      - name: Clean up temporary keystore files
+        if: always()
+        run: |
+          rm -f "${GITHUB_WORKSPACE}/my-upload-key.jks" "${GITHUB_WORKSPACE}/debug.keystore"
+
+      - name: Upload APK workflow artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: CallSync-${{ steps.meta.outputs.tag_name }}-${{ steps.meta.outputs.build_mode }}
+          path: release-artifacts/*
+          if-no-files-found: error
+          retention-days: 30
+
+      - name: Publish GitHub Release
+        if: steps.meta.outputs.create_release == 'true'
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ steps.meta.outputs.tag_name }}
+          name: CallSync ${{ steps.meta.outputs.tag_name }} (${{ steps.meta.outputs.build_mode }})
+          draft: false
+          prerelease: ${{ steps.meta.outputs.build_mode == 'debug' }}
+          generate_release_notes: true
+          files: release-artifacts/*
+          body: |
+            **CallSync ${{ steps.meta.outputs.tag_name }}** APK build (`${{ steps.meta.outputs.build_mode }}`).
+
+            ### ইনস্টলেশন ও যাচাই
+            - নিচের `.apk` ফাইলটি ডাউনলোড করে Android ডিভাইসে ইনস্টল করুন।
+            - ফাইল ইন্টিগ্রিটি যাচাই করতে `.sha256` চেকসাম ব্যবহার করতে পারেন।
+            - প্রথমবার ইনস্টলের পর মাইক্রোফোন, ফোন স্টেট, কল লগ ও নোটিফিকেশন অনুমতি দিন এবং সেরা রেকর্ডিংয়ের জন্য ব্যাটারি অপ্টিমাইজেশন **Unrestricted** রাখুন।

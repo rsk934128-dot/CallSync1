@@ -1,0 +1,6 @@
+{
+  "name": "CallSync",
+  "description": "Mobile call recorder that records calls, uploads audio recordings to a configured website, and saves call records in a cloud database.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

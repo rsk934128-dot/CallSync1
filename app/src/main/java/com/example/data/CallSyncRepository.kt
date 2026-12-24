@@ -1,0 +1,1117 @@
+package com.example.data
+
+import android.content.Context
+import com.example.R
+import com.example.model.AudioQuality
+import com.example.model.CallDirection
+import com.example.model.CallRecording
+import com.example.model.DevicePlatform
+import com.example.model.RegisteredDevice
+import com.example.model.UploadStatus
+import com.example.model.UserConfig
+import com.example.model.WebhookLog
+import com.google.firebase.Firebase
+import com.google.firebase.Timestamp
+import com.google.firebase.auth.FirebaseAuth
+import com.google.firebase.auth.auth
+import com.google.firebase.firestore.DocumentSnapshot
+import com.google.firebase.firestore.FieldValue
+import com.google.firebase.firestore.FirebaseFirestore
+import com.google.firebase.firestore.FirebaseFirestoreException
+import com.google.firebase.firestore.MetadataChanges
+import com.google.firebase.firestore.Source
+import com.google.firebase.firestore.snapshots
+import android.util.Base64
+import com.example.recording.HiddenVaultStorage
+import java.io.File
+import java.io.FileInputStream
+import java.io.FileOutputStream
+import java.net.HttpURLConnection
+import java.net.URL
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.catch
+import kotlinx.coroutines.flow.emitAll
+import kotlinx.coroutines.flow.flow
+import kotlinx.coroutines.flow.map
+import kotlinx.coroutines.tasks.await
+import kotlinx.coroutines.withContext
+
+class CallSyncRepository(
+  private val db: FirebaseFirestore,
+  private val auth: FirebaseAuth = Firebase.auth,
+) {
+  constructor(context: Context) : this(
+    FirebaseFirestore.getInstance(
+      context.applicationContext.getString(R.string.firestore_database_id)
+    )
+  )
+
+  private fun requireUserId(): String =
+    auth.currentUser?.uid
+      ?: throw IllegalStateException("Firestore ব্যবহারের আগে Google দিয়ে সাইন ইন করুন।")
+
+  fun observeUserConfig(userId: String): Flow<UserConfig?> = flow {
+    val uid = requireUserId()
+    check(uid == userId) { "Signed-in user mismatch" }
+    val docRef = db.collection("users").document(userId)
+    emitAll(
+      docRef
+        .snapshots()
+        .map { snapshot ->
+          if (snapshot.exists()) {
+            snapshot.toObject(
+              UserConfig::class.java,
+              DocumentSnapshot.ServerTimestampBehavior.ESTIMATE,
+            )
+          } else {
+            null
+          }
+        }
+        .catch { error ->
+          logListenerError(error, OperationType.GET, docRef.path, userId)
+          throw error
+        }
+    )
+  }
+
+  suspend fun ensureDefaultConfig(
+    userId: String,
+    email: String,
+    displayName: String,
+  ): Result<Unit> {
+    val docPath = "users/$userId"
+    return try {
+      val uid = requireUserId()
+      check(uid == userId) { "Cross-user write blocked" }
+      val docRef = db.collection("users").document(userId)
+      val existing = docRef.get().await()
+      if (!existing.exists()) {
+        val payload =
+          mapOf(
+            "userId" to uid,
+            "email" to email.take(150),
+            "displayName" to displayName.take(100),
+            "webhookUrl" to "https://callsync-ten.vercel.app/api/call-recordings",
+            "webhookAuthToken" to "",
+            "autoRecordCalls" to true,
+            "autoUploadToWebsite" to true,
+            "audioQuality" to AudioQuality.HIGH.name,
+            "createdAt" to FieldValue.serverTimestamp(),
+            "updatedAt" to FieldValue.serverTimestamp(),
+          )
+        docRef.set(payload).await()
+      }
+      Result.success(Unit)
+    } catch (e: CancellationException) {
+      throw e
+    } catch (e: Exception) {
+      handleFirestoreError(e, OperationType.CREATE, docPath)
+      Result.failure(e)
+    }
+  }
+
+  suspend fun saveWebhookSettings(
+    userId: String,
+    webhookUrl: String,
+    authToken: String,
+    autoRecordCalls: Boolean,
+    autoUploadToWebsite: Boolean,
+    audioQuality: AudioQuality,
+  ): Result<Unit> {
+    val docPath = "users/$userId"
+    return try {
+      val uid = requireUserId()
+      check(uid == userId) { "Cross-user write blocked" }
+      val cleanUrl = webhookUrl.trim().take(500)
+      val cleanToken = authToken.trim().take(300)
+      val docRef = db.collection("users").document(userId)
+      val snap = docRef.get().await()
+      if (!snap.exists()) {
+        val payload =
+          mapOf(
+            "userId" to uid,
+            "email" to (auth.currentUser?.email ?: "").take(150),
+            "displayName" to (auth.currentUser?.displayName ?: "").take(100),
+            "webhookUrl" to cleanUrl,
+            "webhookAuthToken" to cleanToken,
+            "autoRecordCalls" to autoRecordCalls,
+            "autoUploadToWebsite" to autoUploadToWebsite,
+            "audioQuality" to audioQuality.name,
+            "createdAt" to FieldValue.serverTimestamp(),
+            "updatedAt" to FieldValue.serverTimestamp(),
+          )
+        docRef.set(payload).await()
+      } else {
+        docRef
+          .update(
+            mapOf(
+              "webhookUrl" to cleanUrl,
+              "webhookAuthToken" to cleanToken,
+              "autoRecordCalls" to autoRecordCalls,
+              "autoUploadToWebsite" to autoUploadToWebsite,
+              "audioQuality" to audioQuality.name,
+              "updatedAt" to FieldValue.serverTimestamp(),
+            )
+          )
+          .await()
+      }
+      Result.success(Unit)
+    } catch (e: CancellationException) {
+      throw e
+    } catch (e: Exception) {
+      handleFirestoreError(e, OperationType.UPDATE, docPath)
+      Result.failure(e)
+    }
+  }
+
+  suspend fun updateRemoteSyncState(
+    userId: String,
+    folderLabel: String? = null,
+    status: String? = null,
+    deviceId: String = "",
+    pendingBackupCount: Long? = null,
+  ): Result<Unit> {
+    val docPath = "users/$userId"
+    return try {
+      val uid = auth.currentUser?.uid ?: return Result.failure(IllegalStateException("Not signed in"))
+      if (uid != userId) return Result.failure(IllegalStateException("Cross-user write blocked"))
+      val updates = mutableMapOf<String, Any>("updatedAt" to FieldValue.serverTimestamp())
+      if (folderLabel != null) {
+        updates["remoteSyncFolderLabel"] = folderLabel.trim().take(160)
+      }
+      if (status != null) {
+        updates["remoteSyncStatus"] = status.trim().take(200)
+      }
+      val docRef = db.collection("users").document(userId)
+      val snap = docRef.get().await()
+      if (!snap.exists()) {
+        val payload =
+          mutableMapOf<String, Any>(
+            "userId" to uid,
+            "email" to (auth.currentUser?.email ?: "").take(150),
+            "displayName" to (auth.currentUser?.displayName ?: "").take(100),
+            "webhookUrl" to "https://callsync-ten.vercel.app/api/call-recordings",
+            "webhookAuthToken" to "",
+            "autoRecordCalls" to true,
+            "autoUploadToWebsite" to true,
+            "audioQuality" to AudioQuality.HIGH.name,
+            "createdAt" to FieldValue.serverTimestamp(),
+            "updatedAt" to FieldValue.serverTimestamp(),
+          )
+        if (folderLabel != null) payload["remoteSyncFolderLabel"] = folderLabel.trim().take(160)
+        if (status != null) payload["remoteSyncStatus"] = status.trim().take(200)
+        docRef.set(payload).await()
+      } else {
+        docRef.update(updates).await()
+      }
+
+      val safeDevId = deviceId.trim().replace(Regex("[^a-zA-Z0-9_-]"), "_").take(128)
+      if (safeDevId.isNotBlank()) {
+        val devRef = docRef.collection("devices").document(safeDevId)
+        val devSnap = devRef.get().await()
+        if (devSnap.exists()) {
+          val devUpdates =
+            mutableMapOf<String, Any>(
+              "active" to true,
+              "lastSeenAt" to FieldValue.serverTimestamp(),
+              "updatedAt" to FieldValue.serverTimestamp(),
+            )
+          if (folderLabel != null) devUpdates["folderLabel"] = folderLabel.trim().take(160)
+          if (status != null) devUpdates["remoteSyncStatus"] = status.trim().take(200)
+          if (pendingBackupCount != null) {
+            devUpdates["pendingBackupCount"] = pendingBackupCount.coerceIn(0L, 100_000L)
+          }
+          devRef.update(devUpdates).await()
+        }
+      }
+      Result.success(Unit)
+    } catch (e: CancellationException) {
+      throw e
+    } catch (e: Exception) {
+      handleFirestoreError(e, OperationType.UPDATE, docPath)
+      Result.failure(e)
+    }
+  }
+
+  suspend fun saveVaultFilterPreferences(
+    userId: String,
+    savedSearches: List<String>? = null,
+    savedTags: List<String>? = null,
+  ): Result<Unit> {
+    val docPath = "users/$userId"
+    return try {
+      val uid = requireUserId()
+      check(uid == userId) { "Cross-user write blocked" }
+      val cleanSearches =
+        savedSearches?.let { list ->
+          val seen = HashSet<String>()
+          list.mapNotNull { raw ->
+            val v = raw.trim().take(80)
+            if (v.isNotEmpty() && seen.add(v.lowercase())) v else null
+          }.take(15)
+        }
+      val cleanTags =
+        savedTags?.let { list ->
+          val seen = HashSet<String>()
+          list.mapNotNull { raw ->
+            val v = raw.trim().removePrefix("#").trim().take(32)
+            if (v.isNotEmpty() && seen.add(v.lowercase())) v else null
+          }.take(20)
+        }
+      if (cleanSearches == null && cleanTags == null) return Result.success(Unit)
+
+      val docRef = db.collection("users").document(userId)
+      val snap = docRef.get().await()
+      if (!snap.exists()) {
+        val payload =
+          mutableMapOf<String, Any>(
+            "userId" to uid,
+            "email" to (auth.currentUser?.email ?: "").take(150),
+            "displayName" to (auth.currentUser?.displayName ?: "").take(100),
+            "webhookUrl" to "https://callsync-ten.vercel.app/api/call-recordings",
+            "webhookAuthToken" to "",
+            "autoRecordCalls" to true,
+            "autoUploadToWebsite" to true,
+            "audioQuality" to AudioQuality.HIGH.name,
+            "createdAt" to FieldValue.serverTimestamp(),
+            "updatedAt" to FieldValue.serverTimestamp(),
+          )
+        if (cleanSearches != null) payload["savedSearches"] = cleanSearches
+        if (cleanTags != null) payload["savedTags"] = cleanTags
+        docRef.set(payload).await()
+      } else {
+        val updates = mutableMapOf<String, Any>("updatedAt" to FieldValue.serverTimestamp())
+        if (cleanSearches != null) updates["savedSearches"] = cleanSearches
+        if (cleanTags != null) updates["savedTags"] = cleanTags
+        docRef.update(updates).await()
+      }
+      Result.success(Unit)
+    } catch (e: CancellationException) {
+      throw e
+    } catch (e: Exception) {
+      handleFirestoreError(e, OperationType.UPDATE, docPath)
+      Result.failure(e)
+    }
+  }
+
+  fun observeRecordings(userId: String): Flow<List<CallRecording>> = flow {
+    val uid = requireUserId()
+    check(uid == userId) { "Signed-in user mismatch" }
+    val path = "users/$userId/recordings"
+    emitAll(
+      db.collection("users")
+        .document(userId)
+        .collection("recordings")
+        .snapshots(MetadataChanges.INCLUDE)
+        .map { snapshot ->
+          snapshot
+            .toObjects(
+              CallRecording::class.java,
+              DocumentSnapshot.ServerTimestampBehavior.ESTIMATE,
+            )
+            .sortedByDescending { it.createdAt ?: Timestamp(0, 0) }
+        }
+        .catch { error ->
+          logListenerError(error, OperationType.LIST, path, userId)
+          throw error
+        }
+    )
+  }
+
+  suspend fun createRecordingRecord(
+    userId: String,
+    recording: CallRecording,
+    preferredRecordingId: String = "",
+  ): Result<String> {
+    var docPath = "users/$userId/recordings"
+    return try {
+      val uid = requireUserId()
+      check(uid == userId) { "Cross-user write blocked" }
+      val recCol = db.collection("users").document(userId).collection("recordings")
+      val cleanPreferred =
+        preferredRecordingId.trim().takeIf {
+          it.length in 1..64 && it.matches(Regex("^[a-zA-Z0-9_\\-]+$"))
+        }
+      val docRef = if (cleanPreferred != null) recCol.document(cleanPreferred) else recCol.document()
+      docPath = docRef.path
+
+      if (cleanPreferred != null) {
+        val existing = docRef.get(Source.SERVER).await()
+        if (existing.exists()) {
+          return Result.success(docRef.id)
+        }
+      }
+
+      val cleanPhone = recording.phoneNumber.trim().ifBlank { "অজানা নম্বর" }.take(60)
+      val cleanContact = recording.contactName.trim().take(100)
+      val cleanFileName = recording.fileName.trim().ifBlank { "recording.m4a" }.take(120)
+      val safeDuration = recording.durationSeconds.coerceIn(0L, 86_400L)
+      val safeBytes = recording.fileSizeBytes.coerceIn(0L, 524_288_000L)
+
+      val payload =
+        mapOf(
+          "userId" to uid,
+          "phoneNumber" to cleanPhone,
+          "contactName" to cleanContact,
+          "callDirection" to CallDirection.safeValueOf(recording.callDirection).name,
+          "durationSeconds" to safeDuration,
+          "fileSizeBytes" to safeBytes,
+          "localFilePath" to recording.localFilePath.take(500),
+          "fileName" to cleanFileName,
+          "notes" to recording.notes.take(500),
+          "tags" to sanitizeTags(recording.tags),
+          "uploadStatus" to UploadStatus.safeValueOf(recording.uploadStatus).name,
+          "webhookEndpoint" to recording.webhookEndpoint.take(500),
+          "httpResponseCode" to recording.httpResponseCode.coerceIn(0L, 599L),
+          "serverResponse" to recording.serverResponse.take(500),
+          "uploadedAtEpochMs" to recording.uploadedAtEpochMs.coerceAtLeast(0L),
+          "audioUrl" to recording.audioUrl.take(1000),
+          "audioChunkCount" to recording.audioChunkCount.coerceIn(0L, 50L),
+          "audioMimeType" to recording.audioMimeType.ifBlank { "audio/mp4" }.take(60),
+          "deviceId" to recording.deviceId.trim().take(128),
+          "deviceName" to recording.deviceName.trim().take(80),
+          "createdAt" to FieldValue.serverTimestamp(),
+          "updatedAt" to FieldValue.serverTimestamp(),
+        )
+      docRef.set(payload).await()
+      Result.success(docRef.id)
+    } catch (e: CancellationException) {
+      throw e
+    } catch (e: Exception) {
+      handleFirestoreError(e, OperationType.CREATE, docPath)
+      Result.failure(e)
+    }
+  }
+
+  suspend fun updateRecordingMetadata(
+    userId: String,
+    recordingId: String,
+    contactName: String,
+    notes: String,
+    tags: List<String> = emptyList(),
+  ): Result<Unit> {
+    val docPath = "users/$userId/recordings/$recordingId"
+    return try {
+      val uid = requireUserId()
+      check(uid == userId) { "Cross-user write blocked" }
+      require(recordingId.isNotBlank()) { "Recording ID required" }
+      db.collection("users")
+        .document(userId)
+        .collection("recordings")
+        .document(recordingId)
+        .update(
+          mapOf(
+            "contactName" to contactName.trim().take(100),
+            "notes" to notes.trim().take(500),
+            "tags" to sanitizeTags(tags),
+            "updatedAt" to FieldValue.serverTimestamp(),
+          )
+        )
+        .await()
+      Result.success(Unit)
+    } catch (e: CancellationException) {
+      throw e
+    } catch (e: Exception) {
+      handleFirestoreError(e, OperationType.UPDATE, docPath)
+      Result.failure(e)
+    }
+  }
+
+  private fun sanitizeTags(rawTags: List<String>): List<String> {
+    val seen = HashSet<String>()
+    val out = ArrayList<String>()
+    for (raw in rawTags) {
+      val clean = raw.trim().removePrefix("#").replace(Regex("\\s+"), " ").take(32)
+      if (clean.isEmpty()) continue
+      val key = clean.lowercase()
+      if (seen.add(key)) {
+        out.add(clean)
+        if (out.size >= 10) break
+      }
+    }
+    return out
+  }
+
+  suspend fun updateRecordingUploadStatus(
+    userId: String,
+    recordingId: String,
+    status: UploadStatus,
+    endpoint: String,
+    httpCode: Int,
+    serverResponse: String,
+    uploadedAtEpochMs: Long,
+    audioUrl: String = "",
+  ): Result<Unit> {
+    val docPath = "users/$userId/recordings/$recordingId"
+    return try {
+      val uid = requireUserId()
+      check(uid == userId) { "Cross-user write blocked" }
+      require(recordingId.isNotBlank()) { "Recording ID required" }
+      val updates =
+        mutableMapOf<String, Any>(
+          "uploadStatus" to status.name,
+          "webhookEndpoint" to endpoint.trim().take(500),
+          "httpResponseCode" to httpCode.toLong().coerceIn(0L, 599L),
+          "serverResponse" to serverResponse.trim().take(500),
+          "uploadedAtEpochMs" to uploadedAtEpochMs.coerceAtLeast(0L),
+          "updatedAt" to FieldValue.serverTimestamp(),
+        )
+      if (audioUrl.isNotBlank()) {
+        updates["audioUrl"] = audioUrl.trim().take(1000)
+      }
+      db.collection("users")
+        .document(userId)
+        .collection("recordings")
+        .document(recordingId)
+        .update(updates)
+        .await()
+      Result.success(Unit)
+    } catch (e: CancellationException) {
+      throw e
+    } catch (e: Exception) {
+      handleFirestoreError(e, OperationType.UPDATE, docPath)
+      Result.failure(e)
+    }
+  }
+
+  suspend fun syncRecordingAudioChunks(
+    userId: String,
+    recordingId: String,
+    file: File,
+    blobUrl: String = "",
+    mimeType: String = "audio/mp4",
+  ): Result<Int> {
+    val docPath = "users/$userId/recordings/$recordingId"
+    return try {
+      val uid = requireUserId()
+      check(uid == userId) { "Cross-user write blocked" }
+      require(recordingId.isNotBlank()) { "Recording ID required" }
+      if (!file.exists() || file.length() <= 0L) {
+        return Result.failure(IllegalArgumentException("Audio file not found"))
+      }
+
+      val cleanMime = mimeType.trim().ifBlank { "audio/mp4" }.take(60)
+      // 540 KB raw -> ~720 KB Base64 (safely below firestore.rules 750,000 char limit), cutting writes/overhead ~45%.
+      val chunkSize = 540_000
+      val maxChunks = 50
+      val totalChunks = ((file.length() + chunkSize - 1L) / chunkSize.toLong()).toInt()
+      if (totalChunks !in 1..maxChunks) {
+        if (blobUrl.isNotBlank()) {
+          db.collection("users")
+            .document(userId)
+            .collection("recordings")
+            .document(recordingId)
+            .update(
+              mapOf(
+                "audioUrl" to blobUrl.trim().take(1000),
+                "audioMimeType" to cleanMime,
+                "updatedAt" to FieldValue.serverTimestamp(),
+              )
+            )
+            .await()
+        }
+        return Result.success(0)
+      }
+
+      val chunks =
+        withContext(Dispatchers.IO) {
+          val list = ArrayList<String>(totalChunks)
+          FileInputStream(file).use { input ->
+            val buffer = ByteArray(chunkSize)
+            while (true) {
+              var offset = 0
+              while (offset < buffer.size) {
+                val read = input.read(buffer, offset, buffer.size - offset)
+                if (read <= 0) break
+                offset += read
+              }
+              if (offset <= 0) break
+              list.add(Base64.encodeToString(buffer, 0, offset, Base64.NO_WRAP))
+            }
+          }
+          list
+        }
+
+      val recRef =
+        db.collection("users").document(userId).collection("recordings").document(recordingId)
+      val existingChunkIds =
+        try {
+          recRef.collection("audio_chunks").get(Source.SERVER).await().documents.map { it.id }.toSet()
+        } catch (_: Exception) {
+          emptySet()
+        }
+      val actualTotal = chunks.size.coerceAtMost(maxChunks)
+      for (idx in 0 until actualTotal) {
+        val chunkDocId = "chunk_$idx"
+        if (chunkDocId in existingChunkIds) continue
+        val chunkPayload =
+          mapOf(
+            "userId" to uid,
+            "recordingId" to recordingId,
+            "chunkIndex" to idx,
+            "totalChunks" to actualTotal,
+            "dataBase64" to chunks[idx],
+            "mimeType" to cleanMime,
+            "createdAt" to FieldValue.serverTimestamp(),
+          )
+        recRef.collection("audio_chunks").document(chunkDocId).set(chunkPayload).await()
+      }
+
+      val updatePayload =
+        mutableMapOf<String, Any>(
+          "audioChunkCount" to actualTotal.toLong(),
+          "audioMimeType" to cleanMime,
+          "updatedAt" to FieldValue.serverTimestamp(),
+        )
+      if (blobUrl.isNotBlank()) {
+        updatePayload["audioUrl"] = blobUrl.trim().take(1000)
+      }
+      recRef.update(updatePayload).await()
+      Result.success(actualTotal)
+    } catch (e: CancellationException) {
+      throw e
+    } catch (e: Exception) {
+      handleFirestoreError(e, OperationType.UPDATE, docPath)
+      Result.failure(e)
+    }
+  }
+
+  suspend fun downloadCloudAudioToVault(
+    context: Context,
+    userId: String,
+    recording: CallRecording,
+  ): Result<File> {
+    val docPath = "users/$userId/recordings/${recording.id}/audio_chunks"
+    return try {
+      val uid = requireUserId()
+      check(uid == userId) { "Cross-user read blocked" }
+      val targetFile =
+        HiddenVaultStorage.createCloudCacheVaultFile(context, recording.id, recording.fileName)
+      if (targetFile.exists() && targetFile.length() > 0L) {
+        return Result.success(targetFile)
+      }
+
+      if (recording.audioUrl.isNotBlank()) {
+        val downloaded =
+          withContext(Dispatchers.IO) {
+            try {
+              val conn =
+                (URL(recording.audioUrl).openConnection() as HttpURLConnection).apply {
+                  connectTimeout = 15_000
+                  readTimeout = 30_000
+                }
+              conn.inputStream.use { input ->
+                FileOutputStream(targetFile).use { out -> input.copyTo(out) }
+              }
+              targetFile.exists() && targetFile.length() > 0L
+            } catch (_: Exception) {
+              targetFile.delete()
+              false
+            }
+          }
+        if (downloaded) {
+          return Result.success(targetFile)
+        }
+      }
+
+      val chunkDocs =
+        db.collection("users")
+          .document(userId)
+          .collection("recordings")
+          .document(recording.id)
+          .collection("audio_chunks")
+          .get()
+          .await()
+          .documents
+          .sortedBy { (it.getLong("chunkIndex") ?: 0L) }
+
+      if (chunkDocs.isEmpty()) {
+        return Result.failure(IllegalStateException("ক্লাউডে এই রেকর্ডিংয়ের অডিও পাওয়া যায়নি"))
+      }
+
+      withContext(Dispatchers.IO) {
+        FileOutputStream(targetFile).use { out ->
+          for (chunk in chunkDocs) {
+            val b64 = chunk.getString("dataBase64").orEmpty()
+            if (b64.isNotEmpty()) {
+              out.write(Base64.decode(b64, Base64.DEFAULT))
+            }
+          }
+        }
+      }
+
+      if (!targetFile.exists() || targetFile.length() <= 0L) {
+        targetFile.delete()
+        return Result.failure(IllegalStateException("অডিও ফাইল ডিকোড করা যায়নি"))
+      }
+      Result.success(targetFile)
+    } catch (e: CancellationException) {
+      throw e
+    } catch (e: Exception) {
+      handleFirestoreError(e, OperationType.LIST, docPath)
+      Result.failure(e)
+    }
+  }
+
+  suspend fun deleteRecording(userId: String, recordingId: String): Result<Unit> {
+    val docPath = "users/$userId/recordings/$recordingId"
+    return try {
+      val uid = requireUserId()
+      check(uid == userId) { "Cross-user delete blocked" }
+      require(recordingId.isNotBlank()) { "Recording ID required" }
+      val recRef =
+        db.collection("users").document(userId).collection("recordings").document(recordingId)
+      val chunkDocs = recRef.collection("audio_chunks").get().await()
+      for (doc in chunkDocs.documents) {
+        doc.reference.delete().await()
+      }
+      recRef.delete().await()
+      Result.success(Unit)
+    } catch (e: CancellationException) {
+      throw e
+    } catch (e: Exception) {
+      handleFirestoreError(e, OperationType.DELETE, docPath)
+      Result.failure(e)
+    }
+  }
+
+  suspend fun batchAddTagsToRecordings(
+    userId: String,
+    recordings: List<CallRecording>,
+    tagsToAdd: List<String>,
+  ): Result<Int> {
+    val cleanTags = sanitizeTags(tagsToAdd)
+    if (cleanTags.isEmpty() || recordings.isEmpty()) return Result.success(0)
+    val docPath = "users/$userId/recordings"
+    return try {
+      val uid = requireUserId()
+      check(uid == userId) { "Cross-user write blocked" }
+      val recCol = db.collection("users").document(userId).collection("recordings")
+      var batch = db.batch()
+      var opCount = 0
+      for (rec in recordings) {
+        if (rec.id.isBlank()) continue
+        val merged = sanitizeTags(rec.tags + cleanTags)
+        batch.update(
+          recCol.document(rec.id),
+          mapOf("tags" to merged, "updatedAt" to FieldValue.serverTimestamp()),
+        )
+        opCount += 1
+        if (opCount >= 400) {
+          batch.commit().await()
+          batch = db.batch()
+          opCount = 0
+        }
+      }
+      if (opCount > 0) {
+        batch.commit().await()
+      }
+      Result.success(recordings.size)
+    } catch (e: CancellationException) {
+      throw e
+    } catch (e: Exception) {
+      handleFirestoreError(e, OperationType.UPDATE, docPath)
+      Result.failure(e)
+    }
+  }
+
+  suspend fun batchDeleteRecordings(
+    userId: String,
+    recordingIds: List<String>,
+  ): Result<Int> {
+    if (recordingIds.isEmpty()) return Result.success(0)
+    val docPath = "users/$userId/recordings"
+    return try {
+      val uid = requireUserId()
+      check(uid == userId) { "Cross-user delete blocked" }
+      val recCol = db.collection("users").document(userId).collection("recordings")
+      var batch = db.batch()
+      var opCount = 0
+      for (recordingId in recordingIds) {
+        if (recordingId.isBlank()) continue
+        val recRef = recCol.document(recordingId)
+        val chunkDocs = recRef.collection("audio_chunks").get().await()
+        for (doc in chunkDocs.documents) {
+          batch.delete(doc.reference)
+          opCount += 1
+          if (opCount >= 400) {
+            batch.commit().await()
+            batch = db.batch()
+            opCount = 0
+          }
+        }
+        batch.delete(recRef)
+        opCount += 1
+        if (opCount >= 400) {
+          batch.commit().await()
+          batch = db.batch()
+          opCount = 0
+        }
+      }
+      if (opCount > 0) {
+        batch.commit().await()
+      }
+      Result.success(recordingIds.size)
+    } catch (e: CancellationException) {
+      throw e
+    } catch (e: Exception) {
+      handleFirestoreError(e, OperationType.DELETE, docPath)
+      Result.failure(e)
+    }
+  }
+
+  fun observeUploadLogs(userId: String): Flow<List<WebhookLog>> = flow {
+    val uid = requireUserId()
+    check(uid == userId) { "Signed-in user mismatch" }
+    val path = "users/$userId/upload_logs"
+    emitAll(
+      db.collection("users")
+        .document(userId)
+        .collection("upload_logs")
+        .snapshots()
+        .map { snapshot ->
+          snapshot
+            .toObjects(
+              WebhookLog::class.java,
+              DocumentSnapshot.ServerTimestampBehavior.ESTIMATE,
+            )
+            .sortedByDescending { it.createdAt ?: Timestamp(0, 0) }
+            .take(40)
+        }
+        .catch { error ->
+          logListenerError(error, OperationType.LIST, path, userId)
+          throw error
+        }
+    )
+  }
+
+  suspend fun addUploadLog(userId: String, log: WebhookLog): Result<Unit> {
+    var docPath = "users/$userId/upload_logs"
+    return try {
+      val uid = requireUserId()
+      check(uid == userId) { "Cross-user write blocked" }
+      val docRef = db.collection("users").document(userId).collection("upload_logs").document()
+      docPath = docRef.path
+      val payload =
+        mapOf(
+          "userId" to uid,
+          "recordingId" to log.recordingId.ifBlank { "TEST_PING" }.take(128),
+          "fileName" to log.fileName.take(120),
+          "targetUrl" to log.targetUrl.take(500),
+          "httpStatus" to log.httpStatus.coerceIn(0L, 599L),
+          "success" to log.success,
+          "responseMessage" to log.responseMessage.take(500),
+          "durationMs" to log.durationMs.coerceIn(0L, 600_000L),
+          "createdAt" to FieldValue.serverTimestamp(),
+        )
+      docRef.set(payload).await()
+      Result.success(Unit)
+    } catch (e: CancellationException) {
+      throw e
+    } catch (e: Exception) {
+      handleFirestoreError(e, OperationType.CREATE, docPath)
+      Result.failure(e)
+    }
+  }
+
+  fun observeDevices(userId: String): Flow<List<RegisteredDevice>> = flow {
+    val uid = requireUserId()
+    check(uid == userId) { "Signed-in user mismatch" }
+    val path = "users/$userId/devices"
+    emitAll(
+      db.collection("users")
+        .document(userId)
+        .collection("devices")
+        .snapshots(MetadataChanges.INCLUDE)
+        .map { snapshot ->
+          snapshot
+            .toObjects(
+              RegisteredDevice::class.java,
+              DocumentSnapshot.ServerTimestampBehavior.ESTIMATE,
+            )
+            .sortedByDescending { it.lastSeenAt ?: it.updatedAt ?: Timestamp(0, 0) }
+        }
+        .catch { error ->
+          logListenerError(error, OperationType.LIST, path, userId)
+          throw error
+        }
+    )
+  }
+
+  suspend fun upsertCurrentDevice(
+    userId: String,
+    deviceId: String,
+    localDeviceName: String,
+    deviceModel: String,
+    osVersion: String,
+    autoRecordEnabled: Boolean,
+    folderLabel: String? = null,
+    pendingBackupCount: Long? = null,
+    remoteSyncStatus: String? = null,
+  ): Result<String> {
+    val safeId = deviceId.trim().replace(Regex("[^a-zA-Z0-9_-]"), "_").take(128)
+    val docPath = "users/$userId/devices/$safeId"
+    return try {
+      val uid = requireUserId()
+      check(uid == userId) { "Cross-user write blocked" }
+      require(safeId.isNotBlank()) { "Device ID required" }
+
+      val cleanModel = deviceModel.trim().ifBlank { "Android Phone" }.take(80)
+      val cleanName = localDeviceName.trim().ifBlank { cleanModel }.take(80)
+      val cleanOs = osVersion.trim().ifBlank { "Android" }.take(60)
+
+      val docRef = db.collection("users").document(userId).collection("devices").document(safeId)
+      val existing = docRef.get().await()
+      if (!existing.exists()) {
+        val payload =
+          mutableMapOf<String, Any>(
+            "userId" to uid,
+            "deviceId" to safeId,
+            "deviceName" to cleanName,
+            "deviceModel" to cleanModel,
+            "osVersion" to cleanOs,
+            "platform" to DevicePlatform.ANDROID.name,
+            "autoRecordEnabled" to autoRecordEnabled,
+            "active" to true,
+            "createdAt" to FieldValue.serverTimestamp(),
+            "lastSeenAt" to FieldValue.serverTimestamp(),
+            "updatedAt" to FieldValue.serverTimestamp(),
+          )
+        if (folderLabel != null) payload["folderLabel"] = folderLabel.trim().take(160)
+        if (pendingBackupCount != null) {
+          payload["pendingBackupCount"] = pendingBackupCount.coerceIn(0L, 100_000L)
+        }
+        if (remoteSyncStatus != null) payload["remoteSyncStatus"] = remoteSyncStatus.trim().take(200)
+        docRef.set(payload).await()
+        Result.success(cleanName)
+      } else {
+        val remoteName = existing.getString("deviceName")?.trim().orEmpty()
+        val updates =
+          mutableMapOf<String, Any>(
+            "deviceModel" to cleanModel,
+            "osVersion" to cleanOs,
+            "platform" to DevicePlatform.ANDROID.name,
+            "autoRecordEnabled" to autoRecordEnabled,
+            "active" to true,
+            "lastSeenAt" to FieldValue.serverTimestamp(),
+            "updatedAt" to FieldValue.serverTimestamp(),
+          )
+        if (folderLabel != null) updates["folderLabel"] = folderLabel.trim().take(160)
+        if (pendingBackupCount != null) {
+          updates["pendingBackupCount"] = pendingBackupCount.coerceIn(0L, 100_000L)
+        }
+        if (remoteSyncStatus != null) updates["remoteSyncStatus"] = remoteSyncStatus.trim().take(200)
+        docRef.update(updates).await()
+        Result.success(remoteName.ifBlank { cleanName })
+      }
+    } catch (e: CancellationException) {
+      throw e
+    } catch (e: Exception) {
+      handleFirestoreError(e, OperationType.UPDATE, docPath)
+      Result.failure(e)
+    }
+  }
+
+  suspend fun toggleDeviceAutoRecord(
+    userId: String,
+    deviceId: String,
+    enabled: Boolean,
+  ): Result<Unit> {
+    val safeId = deviceId.trim().replace(Regex("[^a-zA-Z0-9_-]"), "_").take(128)
+    val docPath = "users/$userId/devices/$safeId"
+    return try {
+      val uid = requireUserId()
+      check(uid == userId) { "Cross-user write blocked" }
+      require(safeId.isNotBlank()) { "Device ID required" }
+      db.collection("users")
+        .document(userId)
+        .collection("devices")
+        .document(safeId)
+        .update(
+          mapOf(
+            "autoRecordEnabled" to enabled,
+            "updatedAt" to FieldValue.serverTimestamp(),
+          )
+        )
+        .await()
+      Result.success(Unit)
+    } catch (e: CancellationException) {
+      throw e
+    } catch (e: Exception) {
+      handleFirestoreError(e, OperationType.UPDATE, docPath)
+      Result.failure(e)
+    }
+  }
+
+  suspend fun triggerRemoteDeviceSync(
+    userId: String,
+    deviceId: String,
+  ): Result<Unit> {
+    val safeId = deviceId.trim().replace(Regex("[^a-zA-Z0-9_-]"), "_").take(128)
+    val docPath = "users/$userId/devices/$safeId"
+    return try {
+      val uid = requireUserId()
+      check(uid == userId) { "Cross-user write blocked" }
+      require(safeId.isNotBlank()) { "Device ID required" }
+      db.collection("users")
+        .document(userId)
+        .collection("devices")
+        .document(safeId)
+        .update(
+          mapOf(
+            "remoteSyncNonce" to System.currentTimeMillis(),
+            "remoteSyncStatus" to "অন্য ডিভাইস থেকে রিমোট সিঙ্ক অনুরোধ পাঠানো হয়েছে...",
+            "updatedAt" to FieldValue.serverTimestamp(),
+          )
+        )
+        .await()
+      Result.success(Unit)
+    } catch (e: CancellationException) {
+      throw e
+    } catch (e: Exception) {
+      handleFirestoreError(e, OperationType.UPDATE, docPath)
+      Result.failure(e)
+    }
+  }
+
+  suspend fun renameDevice(
+    userId: String,
+    deviceId: String,
+    newName: String,
+  ): Result<Unit> {
+    val safeId = deviceId.trim().replace(Regex("[^a-zA-Z0-9_-]"), "_").take(128)
+    val docPath = "users/$userId/devices/$safeId"
+    return try {
+      val uid = requireUserId()
+      check(uid == userId) { "Cross-user write blocked" }
+      val cleanName = newName.trim().take(80)
+      require(safeId.isNotBlank() && cleanName.isNotEmpty()) { "Valid device name required" }
+
+      db.collection("users")
+        .document(userId)
+        .collection("devices")
+        .document(safeId)
+        .update(
+          mapOf(
+            "deviceName" to cleanName,
+            "updatedAt" to FieldValue.serverTimestamp(),
+          )
+        )
+        .await()
+      Result.success(Unit)
+    } catch (e: CancellationException) {
+      throw e
+    } catch (e: Exception) {
+      handleFirestoreError(e, OperationType.UPDATE, docPath)
+      Result.failure(e)
+    }
+  }
+
+  suspend fun removeDevice(userId: String, deviceId: String): Result<Unit> {
+    val safeId = deviceId.trim().replace(Regex("[^a-zA-Z0-9_-]"), "_").take(128)
+    val docPath = "users/$userId/devices/$safeId"
+    return try {
+      val uid = requireUserId()
+      check(uid == userId) { "Cross-user delete blocked" }
+      require(safeId.isNotBlank()) { "Device ID required" }
+      db.collection("users").document(userId).collection("devices").document(safeId).delete().await()
+      Result.success(Unit)
+    } catch (e: CancellationException) {
+      throw e
+    } catch (e: Exception) {
+      handleFirestoreError(e, OperationType.DELETE, docPath)
+      Result.failure(e)
+    }
+  }
+
+  suspend fun getActiveDeviceCount(userId: String): Int {
+    return try {
+      val uid = auth.currentUser?.uid ?: return 0
+      if (uid != userId) return 0
+      db.collection("users").document(userId).collection("devices").get().await().size()
+    } catch (e: CancellationException) {
+      throw e
+    } catch (_: Exception) {
+      0
+    }
+  }
+
+  suspend fun createSyncBatchNotification(
+    userId: String,
+    batchId: String,
+    sourceDeviceId: String,
+    sourceDeviceName: String,
+    recordingIds: List<String>,
+    recordingCount: Long,
+    totalDurationSeconds: Long,
+    latestCallerLabel: String,
+    viaWebhook: Boolean,
+    targetDeviceCount: Long = 0L,
+    isTest: Boolean = false,
+  ): Result<Unit> {
+    val safeBatchId =
+      batchId.trim().replace(Regex("[^a-zA-Z0-9_-]"), "_").take(128).ifBlank {
+        "batch_${System.currentTimeMillis()}"
+      }
+    val docPath = "users/$userId/sync_batches/$safeBatchId"
+    return try {
+      val uid = requireUserId()
+      check(uid == userId) { "Cross-user write blocked" }
+      val cleanIds =
+        recordingIds.map { it.trim().take(128) }.filter { it.isNotBlank() }.distinct().take(100)
+      if (cleanIds.isEmpty()) return Result.success(Unit)
+
+      val safeSourceDeviceId =
+        sourceDeviceId.trim().replace(Regex("[^a-zA-Z0-9_-]"), "_").take(128).ifBlank {
+          "android_device"
+        }
+      val safeCount = recordingCount.coerceIn(cleanIds.size.toLong(), 1000L)
+      val payload =
+        mapOf(
+          "userId" to uid,
+          "batchId" to safeBatchId,
+          "sourceDeviceId" to safeSourceDeviceId,
+          "sourceDeviceName" to sourceDeviceName.trim().take(80),
+          "recordingIds" to cleanIds,
+          "recordingCount" to safeCount,
+          "totalDurationSeconds" to totalDurationSeconds.coerceIn(0L, 8_640_000L),
+          "latestCallerLabel" to latestCallerLabel.trim().take(120),
+          "viaWebhook" to viaWebhook,
+          "targetDeviceCount" to targetDeviceCount.coerceIn(0L, 1000L),
+          "isTest" to isTest,
+          "createdAt" to FieldValue.serverTimestamp(),
+        )
+      db.collection("users")
+        .document(userId)
+        .collection("sync_batches")
+        .document(safeBatchId)
+        .set(payload)
+        .await()
+      Result.success(Unit)
+    } catch (e: CancellationException) {
+      throw e
+    } catch (e: Exception) {
+      handleFirestoreError(e, OperationType.CREATE, docPath)
+      Result.failure(e)
+    }
+  }
+
+  private fun logListenerError(
+    error: Throwable,
+    op: OperationType,
+    path: String,
+    expectedUid: String,
+  ) {
+    val firestoreError =
+      generateSequence(error) { it.cause }
+        .filterIsInstance<FirebaseFirestoreException>()
+        .firstOrNull()
+    if (firestoreError == null && error is CancellationException) throw error
+    val exceptionToLog = firestoreError ?: (error as? Exception)
+    if (exceptionToLog != null && auth.currentUser?.uid == expectedUid) {
+      handleFirestoreError(exceptionToLog, op, path)
+    }
+  }
+}

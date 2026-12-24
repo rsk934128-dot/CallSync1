@@ -1,0 +1,174 @@
+{
+  "entities": {
+    "UserConfig": {
+      "title": "UserConfig",
+      "description": "User profile and website webhook sync configuration.",
+      "type": "object",
+      "properties": {
+        "userId": { "type": "string", "description": "Firebase Auth UID of the owner." },
+        "email": { "type": "string", "description": "User email address." },
+        "displayName": { "type": "string", "description": "User display name." },
+        "webhookUrl": { "type": "string", "description": "Target HTTPS website endpoint URL for uploading recordings." },
+        "webhookAuthToken": { "type": "string", "description": "Optional Bearer token or API key header for webhook requests." },
+        "autoRecordCalls": { "type": "boolean", "description": "Whether incoming/outgoing calls are recorded automatically." },
+        "autoUploadToWebsite": { "type": "boolean", "description": "Whether completed recordings are automatically sent to the website." },
+        "audioQuality": { "type": "string", "enum": ["STANDARD", "HIGH"], "description": "Audio encoding bitrate preset." },
+        "remoteSyncNonce": { "type": "integer", "description": "Monotonic nonce/timestamp requested by web portal to trigger phone folder sync." },
+        "remoteSyncFolderLabel": { "type": "string", "description": "Connected phone folder path label synced to web portal." },
+        "remoteSyncStatus": { "type": "string", "description": "Latest status message for remote phone-to-web folder sync." },
+        "savedSearches": {
+          "type": "array",
+          "items": { "type": "string" },
+          "description": "Recent or saved search queries in the Cloud Vault for quick one-tap filtering (up to 15)."
+        },
+        "savedTags": {
+          "type": "array",
+          "items": { "type": "string" },
+          "description": "Saved quick-filter tags pinned in the Cloud Vault (up to 20)."
+        },
+        "createdAt": { "type": "string", "format": "date-time", "description": "Server timestamp when config was created (FieldValue.serverTimestamp())." },
+        "updatedAt": { "type": "string", "format": "date-time", "description": "Server timestamp when config was updated (FieldValue.serverTimestamp())." }
+      },
+      "required": ["userId", "webhookUrl", "autoRecordCalls", "autoUploadToWebsite", "audioQuality", "createdAt", "updatedAt"]
+    },
+    "CallRecording": {
+      "title": "CallRecording",
+      "description": "Metadata and website sync state for a recorded phone call or voice memo.",
+      "type": "object",
+      "properties": {
+        "userId": { "type": "string", "description": "Firebase Auth UID of the owner." },
+        "phoneNumber": { "type": "string", "description": "Phone number or call label." },
+        "contactName": { "type": "string", "description": "Contact name or custom title." },
+        "callDirection": { "type": "string", "enum": ["OUTGOING", "INCOMING", "MANUAL"], "description": "Call direction or manual recording." },
+        "durationSeconds": { "type": "integer", "description": "Duration of the recording in seconds." },
+        "fileSizeBytes": { "type": "integer", "description": "Size of the local M4A audio file in bytes." },
+        "localFilePath": { "type": "string", "description": "Device file path of the recorded audio." },
+        "fileName": { "type": "string", "description": "Audio file name." },
+        "notes": { "type": "string", "description": "Optional user notes for this recording." },
+        "tags": {
+          "type": "array",
+          "items": { "type": "string" },
+          "description": "Custom labels/tags attached to this recording from the cloud vault or mobile app."
+        },
+        "uploadStatus": { "type": "string", "enum": ["PENDING", "UPLOADING", "UPLOADED", "FAILED"], "description": "Website upload sync status." },
+        "webhookEndpoint": { "type": "string", "description": "Website URL where the recording was sent." },
+        "httpResponseCode": { "type": "integer", "description": "HTTP response code from the website endpoint (0 if not sent)." },
+        "serverResponse": { "type": "string", "description": "Response body snippet or error message from website." },
+        "uploadedAtEpochMs": { "type": "integer", "description": "Epoch milliseconds when uploaded to website (0 if not uploaded)." },
+        "audioUrl": { "type": "string", "description": "Optional remote HTTPS URL of the uploaded audio (e.g., Vercel Blob)." },
+        "audioChunkCount": { "type": "integer", "description": "Number of Base64 audio chunks stored in Firestore subcollection." },
+        "audioMimeType": { "type": "string", "description": "Audio MIME type (default audio/mp4)." },
+        "deviceId": { "type": "string", "description": "Unique app-scoped UUID of the device that created this recording." },
+        "deviceName": { "type": "string", "description": "Human-friendly device name or model label." },
+        "createdAt": { "type": "string", "format": "date-time", "description": "Server creation timestamp (FieldValue.serverTimestamp())." },
+        "updatedAt": { "type": "string", "format": "date-time", "description": "Server update timestamp (FieldValue.serverTimestamp())." }
+      },
+      "required": ["userId", "phoneNumber", "contactName", "callDirection", "durationSeconds", "fileSizeBytes", "localFilePath", "fileName", "notes", "uploadStatus", "webhookEndpoint", "httpResponseCode", "serverResponse", "uploadedAtEpochMs", "createdAt", "updatedAt"]
+    },
+    "RecordingAudioChunk": {
+      "title": "RecordingAudioChunk",
+      "description": "Base64-encoded chunk of a call recording audio file for cross-device playback on the web portal.",
+      "type": "object",
+      "properties": {
+        "userId": { "type": "string", "description": "Firebase Auth UID of the owner." },
+        "recordingId": { "type": "string", "description": "Parent CallRecording document ID." },
+        "chunkIndex": { "type": "integer", "description": "Zero-based chunk order index." },
+        "totalChunks": { "type": "integer", "description": "Total number of chunks in this recording." },
+        "dataBase64": { "type": "string", "description": "Base64 audio slice payload." },
+        "mimeType": { "type": "string", "description": "Audio MIME type (e.g., audio/mp4)." },
+        "createdAt": { "type": "string", "format": "date-time", "description": "Server timestamp (FieldValue.serverTimestamp())." }
+      },
+      "required": ["userId", "recordingId", "chunkIndex", "totalChunks", "dataBase64", "mimeType", "createdAt"]
+    },
+    "WebhookLog": {
+      "title": "WebhookLog",
+      "description": "Audit log entry for each website webhook upload or connection test.",
+      "type": "object",
+      "properties": {
+        "userId": { "type": "string", "description": "Firebase Auth UID of the owner." },
+        "recordingId": { "type": "string", "description": "Associated CallRecording ID or TEST_PING." },
+        "fileName": { "type": "string", "description": "Uploaded file name." },
+        "targetUrl": { "type": "string", "description": "Target website URL." },
+        "httpStatus": { "type": "integer", "description": "HTTP status code returned by the website." },
+        "success": { "type": "boolean", "description": "Whether the upload succeeded (2xx)." },
+        "responseMessage": { "type": "string", "description": "Server response or error details." },
+        "durationMs": { "type": "integer", "description": "Request round-trip duration in milliseconds." },
+        "createdAt": { "type": "string", "format": "date-time", "description": "Server timestamp (FieldValue.serverTimestamp())." }
+      },
+      "required": ["userId", "recordingId", "fileName", "targetUrl", "httpStatus", "success", "responseMessage", "durationMs", "createdAt"]
+    },
+    "RegisteredDevice": {
+      "title": "RegisteredDevice",
+      "description": "Connected Android or Web device synced under the owner CallSync account.",
+      "type": "object",
+      "properties": {
+        "userId": { "type": "string", "description": "Firebase Auth UID of the owner." },
+        "deviceId": { "type": "string", "description": "App-scoped stable UUID or Web browser device ID." },
+        "deviceName": { "type": "string", "description": "Editable friendly device name or model label." },
+        "deviceModel": { "type": "string", "description": "Hardware model or browser platform string." },
+        "osVersion": { "type": "string", "description": "Operating system label." },
+        "platform": { "type": "string", "enum": ["ANDROID", "WEB"], "description": "Client platform type." },
+        "autoRecordEnabled": { "type": "boolean", "description": "Whether auto-recording is enabled on this device." },
+        "active": { "type": "boolean", "description": "Whether the device session is active." },
+        "folderLabel": { "type": "string", "description": "Connected local recordings folder label on this device." },
+        "remoteSyncNonce": { "type": "integer", "description": "Per-device remote folder sync request nonce." },
+        "remoteSyncStatus": { "type": "string", "description": "Latest per-device folder sync/backup status message." },
+        "pendingBackupCount": { "type": "integer", "description": "Number of offline backups queued on this device awaiting upload." },
+        "createdAt": { "type": "string", "format": "date-time", "description": "First registration timestamp (FieldValue.serverTimestamp())." },
+        "lastSeenAt": { "type": "string", "format": "date-time", "description": "Last heartbeat timestamp (FieldValue.serverTimestamp())." },
+        "updatedAt": { "type": "string", "format": "date-time", "description": "Last update timestamp (FieldValue.serverTimestamp())." }
+      },
+      "required": ["userId", "deviceId", "deviceName", "deviceModel", "osVersion", "platform", "autoRecordEnabled", "active", "createdAt", "lastSeenAt", "updatedAt"]
+    },
+    "SyncBatchNotification": {
+      "title": "SyncBatchNotification",
+      "description": "Consolidated cross-device batch push event dispatched when multiple call recordings sync to Cloud Vault.",
+      "type": "object",
+      "properties": {
+        "userId": { "type": "string", "description": "Firebase Auth UID of the owner." },
+        "batchId": { "type": "string", "description": "Unique batch push notification identifier." },
+        "sourceDeviceId": { "type": "string", "description": "Device ID that initiated the batch sync." },
+        "sourceDeviceName": { "type": "string", "description": "Friendly name of the source device." },
+        "recordingIds": {
+          "type": "array",
+          "items": { "type": "string" },
+          "description": "List of recording document IDs included in this synced batch (up to 100)."
+        },
+        "recordingCount": { "type": "integer", "description": "Total number of recordings synced in this batch." },
+        "totalDurationSeconds": { "type": "integer", "description": "Combined duration in seconds of synced recordings." },
+        "latestCallerLabel": { "type": "string", "description": "Most recent caller name or number in the batch." },
+        "viaWebhook": { "type": "boolean", "description": "Whether recordings were also delivered to the website webhook." },
+        "targetDeviceCount": { "type": "integer", "description": "Number of connected Cloud Vault devices targeted for notification." },
+        "isTest": { "type": "boolean", "description": "Whether this batch event is a manual test broadcast." },
+        "createdAt": { "type": "string", "format": "date-time", "description": "Server timestamp when batch completed (FieldValue.serverTimestamp())." }
+      },
+      "required": ["userId", "batchId", "sourceDeviceId", "sourceDeviceName", "recordingIds", "recordingCount", "totalDurationSeconds", "latestCallerLabel", "viaWebhook", "createdAt"]
+    }
+  },
+  "firestore": {
+    "/users/{userId}": {
+      "schema": { "$ref": "#/entities/UserConfig" },
+      "description": "Per-user profile and website webhook sync settings."
+    },
+    "/users/{userId}/recordings/{recordingId}": {
+      "schema": { "$ref": "#/entities/CallRecording" },
+      "description": "Call recordings metadata and website upload status scoped to the owner user."
+    },
+    "/users/{userId}/recordings/{recordingId}/audio_chunks/{chunkId}": {
+      "schema": { "$ref": "#/entities/RecordingAudioChunk" },
+      "description": "Synced audio file chunks scoped to the owner user for web playback."
+    },
+    "/users/{userId}/devices/{deviceId}": {
+      "schema": { "$ref": "#/entities/RegisteredDevice" },
+      "description": "Multi-device registry of phones and web vaults signed into the owner account."
+    },
+    "/users/{userId}/upload_logs/{logId}": {
+      "schema": { "$ref": "#/entities/WebhookLog" },
+      "description": "Webhook upload attempt logs scoped to the owner user."
+    },
+    "/users/{userId}/sync_batches/{batchId}": {
+      "schema": { "$ref": "#/entities/SyncBatchNotification" },
+      "description": "Cross-device batch push notification events for multi-recording syncs."
+    }
+  }
+}

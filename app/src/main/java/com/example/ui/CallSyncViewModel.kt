@@ -1,0 +1,1473 @@
+package com.example.ui
+
+import android.content.Context
+import android.content.Intent
+import android.net.Uri
+import android.os.Build
+import android.provider.Settings
+import android.util.Log
+import androidx.lifecycle.ViewModel
+import androidx.lifecycle.viewModelScope
+import com.example.data.CallSyncRepository
+import com.example.data.GitHubUpdateChecker
+import com.example.data.GitHubUpdateUiState
+import com.example.data.LocalPrefsStore
+import com.example.data.WebsiteWebhookUploader
+import com.example.model.AudioQuality
+import com.example.model.CallDirection
+import com.example.model.CallRecording
+import com.example.model.RegisteredDevice
+import com.example.model.UploadStatus
+import com.example.model.UserConfig
+import com.example.model.WebhookLog
+import com.example.recording.AudioPlaybackManager
+import com.example.recording.CallMonitorService
+import com.example.recording.CallRecorderService
+import com.example.recording.DeviceCallFolderImporter
+import com.example.recording.DeviceIdentityManager
+import com.example.recording.HiddenVaultStorage
+import com.example.recording.LiveRecorderState
+import com.example.recording.PendingCloudUploadManager
+import com.example.recording.PlaybackState
+import com.example.recording.RecorderStateHolder
+import com.example.recording.SyncNotificationHelper
+import com.example.ui.security.AppLockController
+import com.google.firebase.Timestamp
+import com.google.firebase.firestore.FirebaseFirestoreException
+import java.io.File
+import java.util.Date
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.SharingStarted
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.catch
+import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.map
+import kotlinx.coroutines.flow.onEach
+import kotlinx.coroutines.flow.stateIn
+import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.withContext
+
+sealed interface UiState<out T> {
+  data object Loading : UiState<Nothing>
+  data class Success<T>(val data: T) : UiState<T>
+  data class Error(val message: String) : UiState<Nothing>
+}
+
+data class DeviceFolderUiState(
+  val folderUri: String = "",
+  val folderLabel: String = "",
+  val autoImport: Boolean = true,
+  val hideFolderNomedia: Boolean = true,
+  val moveAndHideOriginal: Boolean = false,
+  val preferSystemRecorderOverMic: Boolean = false,
+  val isScanning: Boolean = false,
+  val pendingBackupCount: Int = 0,
+  val isSyncingCloud: Boolean = false,
+  val isOnline: Boolean = true,
+) {
+  val isConnected: Boolean
+    get() = folderUri.isNotBlank()
+}
+
+class CallSyncViewModel(
+  appContext: Context,
+  private val repository: CallSyncRepository,
+  private val webhookUploader: WebsiteWebhookUploader,
+  private val prefsStore: LocalPrefsStore,
+  private val currentUserId: String,
+  userEmail: String,
+  userDisplayName: String,
+) : ViewModel() {
+
+  private val appContext = appContext.applicationContext
+  private val playbackManager = AudioPlaybackManager(viewModelScope)
+  val currentDeviceId: String = DeviceIdentityManager.getDeviceId(this.appContext)
+  val playbackState: StateFlow<PlaybackState> = playbackManager.state
+  val liveRecorderState: StateFlow<LiveRecorderState> = RecorderStateHolder.state
+
+  private val _autoSpeakerDuringCall = MutableStateFlow(prefsStore.autoSpeakerDuringCall)
+  val autoSpeakerDuringCall: StateFlow<Boolean> = _autoSpeakerDuringCall.asStateFlow()
+
+  private val _notifyOnWebsiteSync = MutableStateFlow(prefsStore.notifyOnWebsiteSync)
+  val notifyOnWebsiteSync: StateFlow<Boolean> = _notifyOnWebsiteSync.asStateFlow()
+
+  private val _actionMessage = MutableStateFlow<String?>(null)
+  val actionMessage: StateFlow<String?> = _actionMessage.asStateFlow()
+
+  private val _uploadingIds = MutableStateFlow<Set<String>>(emptySet())
+  val uploadingIds: StateFlow<Set<String>> = _uploadingIds.asStateFlow()
+
+  private val _isTestingWebhook = MutableStateFlow(false)
+  val isTestingWebhook: StateFlow<Boolean> = _isTestingWebhook.asStateFlow()
+
+  private val _lastTestResult = MutableStateFlow<String?>(null)
+  val lastTestResult: StateFlow<String?> = _lastTestResult.asStateFlow()
+
+  private val _githubRepoSlug = MutableStateFlow(prefsStore.githubRepoSlug)
+  val githubRepoSlug: StateFlow<String> = _githubRepoSlug.asStateFlow()
+
+  private val _updateCheckState = MutableStateFlow<GitHubUpdateUiState>(GitHubUpdateUiState.Idle)
+  val updateCheckState: StateFlow<GitHubUpdateUiState> = _updateCheckState.asStateFlow()
+
+  private val _deviceFolderState =
+    MutableStateFlow(
+      DeviceFolderUiState(
+        folderUri = prefsStore.deviceCallFolderUri,
+        folderLabel = prefsStore.deviceCallFolderLabel,
+        autoImport = prefsStore.autoImportDeviceCallFolder,
+        hideFolderNomedia = prefsStore.hideDeviceCallFolderNomedia,
+        moveAndHideOriginal = prefsStore.moveAndHideImportedFiles,
+        preferSystemRecorderOverMic = prefsStore.preferDeviceRecorderOverMic,
+      )
+    )
+  val deviceFolderState: StateFlow<DeviceFolderUiState> = _deviceFolderState.asStateFlow()
+
+  private val _savedSearches = MutableStateFlow(prefsStore.getSavedSearches(currentUserId))
+  val savedSearches: StateFlow<List<String>> = _savedSearches.asStateFlow()
+
+  private val _savedFilterTags = MutableStateFlow(prefsStore.getSavedFilterTags(currentUserId))
+  val savedFilterTags: StateFlow<List<String>> = _savedFilterTags.asStateFlow()
+
+  private var pendingVaultPrefWrites = 0
+  private val cloudSyncMutex = Mutex()
+  private val autoSyncedAttemptIds = HashSet<String>()
+  private var batchUploadJob: kotlinx.coroutines.Job? = null
+
+  val userConfigState: StateFlow<UiState<UserConfig?>> =
+    repository
+      .observeUserConfig(currentUserId)
+      .onEach { cfg ->
+        if (cfg != null) {
+          prefsStore.autoUploadToWebsite = cfg.autoUploadToWebsite
+          prefsStore.webhookUrl = cfg.webhookUrl
+          prefsStore.webhookAuthToken = cfg.webhookAuthToken
+          prefsStore.audioQuality = AudioQuality.safeValueOf(cfg.audioQuality)
+          if (pendingVaultPrefWrites == 0) {
+            _savedSearches.value = cfg.savedSearches
+            prefsStore.setSavedSearches(currentUserId, cfg.savedSearches)
+            _savedFilterTags.value = cfg.savedTags
+            prefsStore.setSavedFilterTags(currentUserId, cfg.savedTags)
+          }
+          if (cfg.remoteSyncNonce > 0L) {
+            DeviceCallFolderImporter.handleRemoteSyncRequestIfNeeded(
+              appContext,
+              cfg.remoteSyncNonce,
+            )
+          }
+        }
+      }
+      .map<UserConfig?, UiState<UserConfig?>> { UiState.Success(it) }
+      .catch { error ->
+        val firestoreError =
+          generateSequence(error) { it.cause }
+            .filterIsInstance<FirebaseFirestoreException>()
+            .firstOrNull()
+        if (firestoreError == null && error is CancellationException) throw error
+        val rootError = firestoreError ?: error
+        Log.w(TAG, "Error observing user config", rootError)
+        emit(UiState.Error(rootError.message ?: "সেটিংস লোড করা যায়নি"))
+      }
+      .stateIn(
+        scope = viewModelScope,
+        started = SharingStarted.WhileSubscribed(STOP_TIMEOUT_MILLIS),
+        initialValue = UiState.Loading,
+      )
+
+  val recordingsState: StateFlow<UiState<List<CallRecording>>> =
+    combine(
+      repository.observeRecordings(currentUserId).onEach { list -> autoSyncMissingCloudChunks(list) },
+      PendingCloudUploadManager.pendingItemsFlow,
+      PendingCloudUploadManager.isFlushingFlow,
+    ) { remoteList, pendingItems, isFlushing ->
+      val remoteIds = remoteList.mapTo(HashSet(remoteList.size)) { it.id }
+      val deviceName = DeviceIdentityManager.getDeviceName(appContext)
+      val localOnlyRecords =
+        pendingItems
+          .asSequence()
+          .filter { item ->
+            (item.ownerUserId.isBlank() || item.ownerUserId == currentUserId) &&
+              item.targetRecordingId !in remoteIds
+          }
+          .sortedByDescending { it.createdAtEpochMs }
+          .map { item ->
+            val ts = Timestamp(Date(item.createdAtEpochMs.coerceAtLeast(1L)))
+            CallRecording(
+              id = item.targetRecordingId,
+              userId = currentUserId,
+              phoneNumber = item.phoneNumber,
+              contactName = item.contactName,
+              callDirection = item.callDirection,
+              durationSeconds = item.durationSeconds,
+              fileSizeBytes = item.fileSizeBytes,
+              localFilePath = item.localVaultPath,
+              fileName = item.displayFileName,
+              notes = item.notes,
+              tags = item.tags,
+              uploadStatus =
+                if (isFlushing) UploadStatus.UPLOADING.name else UploadStatus.PENDING.name,
+              webhookEndpoint = prefsStore.webhookUrl.trim(),
+              httpResponseCode = 0L,
+              serverResponse = item.serverInfo,
+              uploadedAtEpochMs = 0L,
+              audioUrl = "",
+              audioChunkCount = 0L,
+              audioMimeType = item.audioMimeType,
+              deviceId = currentDeviceId,
+              deviceName = deviceName,
+              createdAt = ts,
+              updatedAt = ts,
+            )
+          }
+          .toList()
+      UiState.Success(localOnlyRecords + remoteList) as UiState<List<CallRecording>>
+    }
+      .catch { error ->
+        val firestoreError =
+          generateSequence(error) { it.cause }
+            .filterIsInstance<FirebaseFirestoreException>()
+            .firstOrNull()
+        if (firestoreError == null && error is CancellationException) throw error
+        val rootError = firestoreError ?: error
+        Log.w(TAG, "Error observing recordings", rootError)
+        emit(UiState.Error(rootError.message ?: "রেকর্ডিং তালিকা লোড করা যায়নি"))
+      }
+      .stateIn(
+        scope = viewModelScope,
+        started = SharingStarted.WhileSubscribed(STOP_TIMEOUT_MILLIS),
+        initialValue = UiState.Loading,
+      )
+
+  val uploadLogsState: StateFlow<UiState<List<WebhookLog>>> =
+    repository
+      .observeUploadLogs(currentUserId)
+      .map<List<WebhookLog>, UiState<List<WebhookLog>>> { UiState.Success(it) }
+      .catch { error ->
+        val firestoreError =
+          generateSequence(error) { it.cause }
+            .filterIsInstance<FirebaseFirestoreException>()
+            .firstOrNull()
+        if (firestoreError == null && error is CancellationException) throw error
+        val rootError = firestoreError ?: error
+        Log.w(TAG, "Error observing upload logs", rootError)
+        emit(UiState.Error(rootError.message ?: "আপলোড লগ লোড করা যায়নি"))
+      }
+      .stateIn(
+        scope = viewModelScope,
+        started = SharingStarted.WhileSubscribed(STOP_TIMEOUT_MILLIS),
+        initialValue = UiState.Loading,
+      )
+
+  val devicesState: StateFlow<UiState<List<RegisteredDevice>>> =
+    repository
+      .observeDevices(currentUserId)
+      .onEach { list ->
+        val mine = list.firstOrNull { it.deviceId == currentDeviceId }
+        if (mine != null) {
+          if (mine.deviceName.isNotBlank()) {
+            DeviceIdentityManager.saveDeviceAlias(appContext, mine.deviceName)
+          }
+          if (prefsStore.autoRecordCalls != mine.autoRecordEnabled) {
+            prefsStore.autoRecordCalls = mine.autoRecordEnabled
+          }
+          if (mine.remoteSyncNonce > 0L) {
+            DeviceCallFolderImporter.handleRemoteSyncRequestIfNeeded(
+              appContext,
+              mine.remoteSyncNonce,
+            )
+          }
+        }
+      }
+      .map<List<RegisteredDevice>, UiState<List<RegisteredDevice>>> { UiState.Success(it) }
+      .catch { error ->
+        val firestoreError =
+          generateSequence(error) { it.cause }
+            .filterIsInstance<FirebaseFirestoreException>()
+            .firstOrNull()
+        if (firestoreError == null && error is CancellationException) throw error
+        val rootError = firestoreError ?: error
+        Log.w(TAG, "Error observing devices", rootError)
+        emit(UiState.Error(rootError.message ?: "ডিভাইস তালিকা লোড করা যায়নি"))
+      }
+      .stateIn(
+        scope = viewModelScope,
+        started = SharingStarted.WhileSubscribed(STOP_TIMEOUT_MILLIS),
+        initialValue = UiState.Loading,
+      )
+
+  init {
+    if (currentUserId.isNotBlank()) {
+      prefsStore.lastSignedInUserId = currentUserId
+    }
+    viewModelScope.launch {
+      PendingCloudUploadManager.pendingCountFlow.collect { pending ->
+        _deviceFolderState.update { it.copy(pendingBackupCount = pending) }
+      }
+    }
+    viewModelScope.launch {
+      PendingCloudUploadManager.isFlushingFlow.collect { flushing ->
+        _deviceFolderState.update { it.copy(isSyncingCloud = flushing) }
+      }
+    }
+    viewModelScope.launch {
+      PendingCloudUploadManager.isOnlineFlow.collect { online ->
+        _deviceFolderState.update { it.copy(isOnline = online) }
+      }
+    }
+    viewModelScope.launch {
+      PendingCloudUploadManager.refreshState(appContext)
+      repository.ensureDefaultConfig(currentUserId, userEmail, userDisplayName)
+      registerCurrentDeviceHeartbeat()
+      if (prefsStore.deviceCallFolderUri.isNotBlank()) {
+        DeviceCallFolderImporter.publishConnectedFolderState(appContext)
+        if (prefsStore.autoImportDeviceCallFolder) {
+          DeviceCallFolderImporter.importNewRecordings(
+            context = appContext,
+            maxFiles = 25,
+            onlyModifiedWithinMs = null,
+            refreshNoMedia = false,
+          )
+        }
+      }
+      if (PendingCloudUploadManager.hasPendingItems(appContext) &&
+        PendingCloudUploadManager.isNetworkAvailable(appContext)
+      ) {
+        PendingCloudUploadManager.flushPendingUploads(appContext)
+      }
+    }
+  }
+
+  fun onForegroundResumed() {
+    viewModelScope.launch {
+      PendingCloudUploadManager.refreshState(appContext)
+      if (prefsStore.deviceCallFolderUri.isNotBlank() && prefsStore.autoImportDeviceCallFolder) {
+        DeviceCallFolderImporter.importNewRecordings(
+          context = appContext,
+          maxFiles = 25,
+          onlyModifiedWithinMs = null,
+          refreshNoMedia = false,
+        )
+      }
+      if (PendingCloudUploadManager.hasPendingItems(appContext) &&
+        PendingCloudUploadManager.isNetworkAvailable(appContext)
+      ) {
+        PendingCloudUploadManager.flushPendingUploads(appContext)
+      }
+      registerCurrentDeviceHeartbeat()
+    }
+  }
+
+  private suspend fun registerCurrentDeviceHeartbeat(autoRecordOverride: Boolean? = null) {
+    val result =
+      repository.upsertCurrentDevice(
+        userId = currentUserId,
+        deviceId = currentDeviceId,
+        localDeviceName = DeviceIdentityManager.getDeviceName(appContext),
+        deviceModel = DeviceIdentityManager.getDeviceModel(),
+        osVersion = DeviceIdentityManager.getOsVersionLabel(),
+        autoRecordEnabled = autoRecordOverride ?: prefsStore.autoRecordCalls,
+        folderLabel = prefsStore.deviceCallFolderLabel,
+        pendingBackupCount = PendingCloudUploadManager.pendingCountFlow.value.toLong(),
+      )
+    result.getOrNull()?.let { authoritativeName ->
+      if (authoritativeName.isNotBlank()) {
+        DeviceIdentityManager.saveDeviceAlias(appContext, authoritativeName)
+      }
+    }
+  }
+
+  private fun autoSyncMissingCloudChunks(recordings: List<CallRecording>) {
+    val candidates =
+      recordings.filter { rec ->
+        rec.id.isNotBlank() &&
+          rec.audioChunkCount == 0L &&
+          rec.audioUrl.isBlank() &&
+          !PendingCloudUploadManager.isRecordingQueued(rec.id) &&
+          !autoSyncedAttemptIds.contains(rec.id)
+      }
+    if (candidates.isEmpty()) return
+
+    viewModelScope.launch {
+      cloudSyncMutex.withLock {
+        for (rec in candidates) {
+          if (autoSyncedAttemptIds.contains(rec.id)) continue
+          val localFile =
+            HiddenVaultStorage.resolvePlayableFile(
+              context = appContext,
+              localFilePath = rec.localFilePath,
+              recordingId = rec.id,
+              fileName = rec.fileName,
+            ) ?: continue
+          autoSyncedAttemptIds.add(rec.id)
+          repository.syncRecordingAudioChunks(
+            userId = currentUserId,
+            recordingId = rec.id,
+            file = localFile,
+            mimeType = rec.audioMimeType.ifBlank { "audio/mp4" },
+          )
+        }
+      }
+    }
+  }
+
+  fun dialNumber(context: Context, phoneNumber: String, contactName: String) {
+    val cleanNumber = phoneNumber.trim()
+    if (cleanNumber.isBlank()) {
+      _actionMessage.value = "কল করতে একটি ফোন নম্বর লিখুন"
+      return
+    }
+    prefsStore.savePendingDial(cleanNumber, contactName)
+    val dialIntent =
+      Intent(Intent.ACTION_DIAL, Uri.parse("tel:${Uri.encode(cleanNumber)}")).apply {
+        addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+      }
+    try {
+      context.startActivity(dialIntent)
+    } catch (_: Exception) {
+      _actionMessage.value = "ডিভাইসের ডায়ালার চালু করা যায়নি"
+    }
+  }
+
+  fun startManualRecording(context: Context, phoneNumber: String, contactName: String) {
+    val label = phoneNumber.trim().ifBlank { "সরাসরি রেকর্ডিং" }
+    val direction = if (phoneNumber.isNotBlank()) CallDirection.OUTGOING else CallDirection.MANUAL
+    CallRecorderService.startRecording(
+      context = context,
+      phoneNumber = label,
+      contactName = contactName.trim(),
+      direction = direction,
+    )
+  }
+
+  fun stopRecording(context: Context) {
+    CallRecorderService.stopRecording(context)
+  }
+
+  fun togglePlay(recording: CallRecording) {
+    val localFile =
+      HiddenVaultStorage.resolvePlayableFile(
+        context = appContext,
+        localFilePath = recording.localFilePath,
+        recordingId = recording.id,
+        fileName = recording.fileName,
+      )
+    if (localFile != null) {
+      playbackManager.togglePlay(appContext, recording.id, localFile)
+      return
+    }
+
+    if (recording.audioUrl.isNotBlank() || recording.audioChunkCount > 0L) {
+      playbackManager.setLoading(recording.id)
+      viewModelScope.launch {
+        val result = repository.downloadCloudAudioToVault(appContext, currentUserId, recording)
+        result
+          .onSuccess { cachedVaultFile ->
+            playbackManager.togglePlay(appContext, recording.id, cachedVaultFile)
+          }
+          .onFailure { err ->
+            playbackManager.reportError(
+              recording.id,
+              err.localizedMessage ?: "ক্লাউড থেকে অডিও নামানো যায়নি",
+            )
+          }
+      }
+      return
+    }
+
+    playbackManager.togglePlay(appContext, recording.id, null)
+  }
+
+  fun seekAudio(positionMs: Int) {
+    playbackManager.seekTo(positionMs)
+  }
+
+  fun toggleSpeechBoost() {
+    playbackManager.toggleSpeechBoost()
+  }
+
+  fun uploadRecordingToWebsite(recording: CallRecording) {
+    val targetUrl = prefsStore.webhookUrl.trim()
+    if (recording.id.isBlank()) return
+
+    val localFile =
+      HiddenVaultStorage.resolvePlayableFile(
+        context = appContext,
+        localFilePath = recording.localFilePath,
+        recordingId = recording.id,
+        fileName = recording.fileName,
+      )
+
+    viewModelScope.launch {
+      _uploadingIds.update { it + recording.id }
+
+      if (PendingCloudUploadManager.isRecordingQueued(recording.id)) {
+        val flushed = PendingCloudUploadManager.flushPendingUploads(appContext, forceRetry = true)
+        _uploadingIds.update { it - recording.id }
+        _actionMessage.value =
+          if (flushed > 0) "ফোনের রেকর্ডিং আপনার অ্যাকাউন্ট ক্লাউডে সিঙ্ক হয়েছে ✓"
+          else if (!PendingCloudUploadManager.isNetworkAvailable(appContext)) {
+            "ইন্টারনেট নেই — রেকর্ডিং ফোনের ভেতরে আপনার অ্যাকাউন্টে নিরাপদে সেভ আছে"
+          } else {
+            "রেকর্ডিংটি সিঙ্ক করার চেষ্টা চলছে — অনুগ্রহ করে একটু পর আবার দেখুন"
+          }
+        return@launch
+      }
+
+      if (localFile == null || !localFile.exists() || localFile.length() <= 0L) {
+        _uploadingIds.update { it - recording.id }
+        _actionMessage.value = "এই ডিভাইসের গোপন ভল্টে অডিও ফাইল পাওয়া যায়নি"
+        return@launch
+      }
+
+      if (recording.audioChunkCount == 0L) {
+        val chunkRes =
+          repository.syncRecordingAudioChunks(
+            userId = currentUserId,
+            recordingId = recording.id,
+            file = localFile,
+            mimeType = recording.audioMimeType.ifBlank { "audio/mp4" },
+          )
+        if (!WebsiteWebhookUploader.isValidHttpUrl(targetUrl)) {
+          _uploadingIds.update { it - recording.id }
+          if (chunkRes.isSuccess) {
+            SyncNotificationHelper.notifyRecordingReachedWebsite(
+              context = appContext,
+              recordingId = recording.id,
+              contactName = recording.contactName,
+              phoneNumber = recording.phoneNumber,
+              callDirection = recording.callDirection,
+              durationSeconds = recording.durationSeconds,
+              deviceName = recording.deviceName.ifBlank { DeviceIdentityManager.getDeviceName(appContext) },
+              viaWebhook = false,
+            )
+          }
+          _actionMessage.value =
+            if (chunkRes.isSuccess) "অডিও ওয়েবসাইট ক্লাউড ভল্টে সিঙ্ক হয়েছে ✓"
+            else chunkRes.exceptionOrNull()?.localizedMessage ?: "ক্লাউড সিঙ্ক ব্যর্থ হয়েছে"
+          return@launch
+        }
+      }
+
+      if (!WebsiteWebhookUploader.isValidHttpUrl(targetUrl)) {
+        _uploadingIds.update { it - recording.id }
+        _actionMessage.value = "অডিও ওয়েবসাইট ভল্টে আছে (ওয়েবহুকের জন্য 'ওয়েবসাইট সেটআপ' দেখুন)"
+        return@launch
+      }
+
+      repository.updateRecordingUploadStatus(
+        userId = currentUserId,
+        recordingId = recording.id,
+        status = UploadStatus.UPLOADING,
+        endpoint = targetUrl,
+        httpCode = 0,
+        serverResponse = "ওয়েবসাইটে পাঠানো হচ্ছে...",
+        uploadedAtEpochMs = 0L,
+      )
+
+      val outcome =
+        webhookUploader.uploadRecording(
+          file = localFile,
+          recording = recording,
+          recordingId = recording.id,
+          webhookUrl = targetUrl,
+          authToken = prefsStore.webhookAuthToken,
+        )
+
+      val nextStatus = if (outcome.success) UploadStatus.UPLOADED else UploadStatus.FAILED
+      val uploadedAt = if (outcome.success) System.currentTimeMillis() else 0L
+      repository.updateRecordingUploadStatus(
+        userId = currentUserId,
+        recordingId = recording.id,
+        status = nextStatus,
+        endpoint = targetUrl,
+        httpCode = outcome.httpCode,
+        serverResponse = outcome.message,
+        uploadedAtEpochMs = uploadedAt,
+        audioUrl = outcome.blobUrl,
+      )
+
+      repository.addUploadLog(
+        currentUserId,
+        WebhookLog(
+          userId = currentUserId,
+          recordingId = recording.id,
+          fileName = recording.fileName,
+          targetUrl = targetUrl,
+          httpStatus = outcome.httpCode.toLong(),
+          success = outcome.success,
+          responseMessage = outcome.message,
+          durationMs = outcome.durationMs,
+        ),
+      )
+
+      if (outcome.success) {
+        SyncNotificationHelper.notifyRecordingReachedWebsite(
+          context = appContext,
+          recordingId = recording.id,
+          contactName = recording.contactName,
+          phoneNumber = recording.phoneNumber,
+          callDirection = recording.callDirection,
+          durationSeconds = recording.durationSeconds,
+          deviceName = recording.deviceName.ifBlank { DeviceIdentityManager.getDeviceName(appContext) },
+          viaWebhook = true,
+        )
+      }
+
+      _uploadingIds.update { it - recording.id }
+      _actionMessage.value =
+        if (outcome.success) {
+          "রেকর্ডিং সফলভাবে ওয়েবসাইটে পাঠানো হয়েছে (HTTP ${outcome.httpCode})"
+        } else {
+          "ওয়েব ক্লাউডে আছে, তবে ওয়েবহুক ব্যর্থ: ${outcome.message}"
+        }
+    }
+  }
+
+  fun uploadAllPending(recordings: List<CallRecording>) {
+    if (batchUploadJob?.isActive == true) {
+      _actionMessage.value = "একটি ব্যাচ আপলোড ইতিমধ্যে চলছে..."
+      return
+    }
+    val pending =
+      recordings.filter {
+        val status = UploadStatus.safeValueOf(it.uploadStatus)
+        status == UploadStatus.PENDING ||
+          status == UploadStatus.FAILED ||
+          (it.audioChunkCount == 0L && it.audioUrl.isBlank())
+      }
+    if (pending.isEmpty()) {
+      _actionMessage.value = "সিঙ্ক করার মতো কোনো অপেক্ষমাণ রেকর্ডিং নেই"
+      return
+    }
+    if (pending.size == 1) {
+      uploadRecordingToWebsite(pending.first())
+      return
+    }
+
+    batchUploadJob =
+      viewModelScope.launch {
+        val batchId =
+          "batch_${java.util.UUID.randomUUID().toString().replace("-", "").take(16)}"
+        val targetUrl = prefsStore.webhookUrl.trim()
+        val hasValidWebhook = WebsiteWebhookUploader.isValidHttpUrl(targetUrl)
+        val succeeded = mutableListOf<Pair<CallRecording, Boolean>>()
+
+        for (recording in pending) {
+          if (recording.id.isBlank()) continue
+          val localFile =
+            HiddenVaultStorage.resolvePlayableFile(
+              context = appContext,
+              localFilePath = recording.localFilePath,
+              recordingId = recording.id,
+              fileName = recording.fileName,
+            )
+          if (localFile == null || !localFile.exists() || localFile.length() <= 0L) {
+            continue
+          }
+
+          _uploadingIds.update { it + recording.id }
+          try {
+            var chunksReady = recording.audioChunkCount > 0L
+            if (!chunksReady) {
+              val chunkRes =
+                repository.syncRecordingAudioChunks(
+                  userId = currentUserId,
+                  recordingId = recording.id,
+                  file = localFile,
+                  mimeType = recording.audioMimeType.ifBlank { "audio/mp4" },
+                )
+              chunksReady = chunkRes.isSuccess
+            }
+
+            if (!hasValidWebhook) {
+              if (chunksReady) {
+                succeeded += (recording to false)
+              }
+              continue
+            }
+
+            repository.updateRecordingUploadStatus(
+              userId = currentUserId,
+              recordingId = recording.id,
+              status = UploadStatus.UPLOADING,
+              endpoint = targetUrl,
+              httpCode = 0,
+              serverResponse = "ব্যাচ হিসেবে ওয়েবসাইটে পাঠানো হচ্ছে...",
+              uploadedAtEpochMs = 0L,
+            )
+
+            val outcome =
+              webhookUploader.uploadRecording(
+                file = localFile,
+                recording = recording,
+                recordingId = recording.id,
+                webhookUrl = targetUrl,
+                authToken = prefsStore.webhookAuthToken,
+                suppressIndividualPush = true,
+                batchId = batchId,
+              )
+
+            val nextStatus = if (outcome.success) UploadStatus.UPLOADED else UploadStatus.FAILED
+            val uploadedAt = if (outcome.success) System.currentTimeMillis() else 0L
+            repository.updateRecordingUploadStatus(
+              userId = currentUserId,
+              recordingId = recording.id,
+              status = nextStatus,
+              endpoint = targetUrl,
+              httpCode = outcome.httpCode,
+              serverResponse = outcome.message,
+              uploadedAtEpochMs = uploadedAt,
+              audioUrl = outcome.blobUrl,
+            )
+
+            repository.addUploadLog(
+              currentUserId,
+              WebhookLog(
+                userId = currentUserId,
+                recordingId = recording.id,
+                fileName = recording.fileName,
+                targetUrl = targetUrl,
+                httpStatus = outcome.httpCode.toLong(),
+                success = outcome.success,
+                responseMessage = outcome.message,
+                durationMs = outcome.durationMs,
+              ),
+            )
+
+            if (outcome.success) {
+              succeeded += (recording to true)
+            } else if (chunksReady && recording.audioChunkCount == 0L) {
+              succeeded += (recording to false)
+            }
+          } finally {
+            _uploadingIds.update { it - recording.id }
+          }
+        }
+
+        val deviceName = DeviceIdentityManager.getDeviceName(appContext)
+        if (succeeded.size >= 2) {
+          val recIds = succeeded.map { it.first.id }
+          val totalDuration = succeeded.sumOf { it.first.durationSeconds }
+          val latest = succeeded.last().first
+          val latestLabel = latest.contactName.ifBlank { latest.phoneNumber.ifBlank { "কল রেকর্ডিং" } }
+          val anyViaWebhook = succeeded.any { it.second }
+          val deviceCount = repository.getActiveDeviceCount(currentUserId)
+
+          SyncNotificationHelper.notifyBatchUploadedToWebsite(
+            context = appContext,
+            recordingIds = recIds,
+            latestCallerLabel = latestLabel,
+            viaWebhook = anyViaWebhook,
+            batchId = batchId,
+            totalDurationSeconds = totalDuration,
+            sourceDeviceName = deviceName,
+            targetDeviceCount = deviceCount,
+          )
+
+          repository.createSyncBatchNotification(
+            userId = currentUserId,
+            batchId = batchId,
+            sourceDeviceId = currentDeviceId,
+            sourceDeviceName = deviceName,
+            recordingIds = recIds,
+            recordingCount = recIds.size.toLong(),
+            totalDurationSeconds = totalDuration,
+            latestCallerLabel = latestLabel,
+            viaWebhook = anyViaWebhook,
+            targetDeviceCount = deviceCount.toLong(),
+          )
+
+          webhookUploader.sendBatchPushNotification(
+            webhookUrl = prefsStore.webhookUrl,
+            authToken = prefsStore.webhookAuthToken,
+            userId = currentUserId,
+            batchId = batchId,
+            recordingIds = recIds,
+            recordingCount = recIds.size,
+            totalDurationSeconds = totalDuration,
+            latestCallerLabel = latestLabel,
+            sourceDeviceId = currentDeviceId,
+            sourceDeviceName = deviceName,
+            viaWebhook = anyViaWebhook,
+          )
+
+          _actionMessage.value =
+            "${succeeded.size}টি রেকর্ডিং একসাথে সিঙ্ক ও সব ডিভাইসে ব্যাচ নোটিফিকেশন পাঠানো হয়েছে ✓"
+        } else if (succeeded.size == 1) {
+          val (onlyRec, viaWebhook) = succeeded.first()
+          val onlyDevName = onlyRec.deviceName.ifBlank { deviceName }
+          SyncNotificationHelper.notifyRecordingReachedWebsite(
+            context = appContext,
+            recordingId = onlyRec.id,
+            contactName = onlyRec.contactName,
+            phoneNumber = onlyRec.phoneNumber,
+            callDirection = onlyRec.callDirection,
+            durationSeconds = onlyRec.durationSeconds,
+            deviceName = onlyDevName,
+            viaWebhook = viaWebhook,
+          )
+          if (viaWebhook) {
+            val singleCaller =
+              onlyRec.contactName.ifBlank { onlyRec.phoneNumber.ifBlank { "কল রেকর্ডিং" } }
+            webhookUploader.sendBatchPushNotification(
+              webhookUrl = prefsStore.webhookUrl,
+              authToken = prefsStore.webhookAuthToken,
+              userId = currentUserId,
+              batchId = batchId,
+              recordingIds = listOf(onlyRec.id),
+              recordingCount = 1,
+              totalDurationSeconds = onlyRec.durationSeconds,
+              latestCallerLabel = singleCaller,
+              sourceDeviceId = currentDeviceId,
+              sourceDeviceName = onlyDevName,
+              viaWebhook = true,
+            )
+          }
+          _actionMessage.value = "১টি রেকর্ডিং ওয়েবসাইটে পাঠানো হয়েছে ✓"
+        } else {
+          _actionMessage.value = "কোনো অপেক্ষমাণ রেকর্ডিং আপলোড করা যায়নি"
+        }
+      }
+  }
+
+  fun updateRecordingDetails(
+    recordingId: String,
+    contactName: String,
+    notes: String,
+    tags: List<String> = emptyList(),
+  ) {
+    viewModelScope.launch {
+      if (PendingCloudUploadManager.isRecordingQueued(recordingId)) {
+        val ok =
+          PendingCloudUploadManager.updateMetadataByRecordingId(
+            context = appContext,
+            recordingId = recordingId,
+            contactName = contactName,
+            notes = notes,
+            tags = tags,
+          )
+        _actionMessage.value =
+          if (ok) "ফোনের রেকর্ডিংয়ে নোট ও ট্যাগ সংরক্ষিত হয়েছে"
+          else "আপডেট করা যায়নি"
+        return@launch
+      }
+      val result =
+        repository.updateRecordingMetadata(currentUserId, recordingId, contactName, notes, tags)
+      _actionMessage.value =
+        if (result.isSuccess) "নোট ও ট্যাগ আপডেট হয়েছে"
+        else result.exceptionOrNull()?.localizedMessage ?: "আপডেট করা যায়নি"
+    }
+  }
+
+  fun deleteRecording(recording: CallRecording) {
+    if (playbackState.value.activeRecordingId == recording.id) {
+      playbackManager.stop()
+    }
+    viewModelScope.launch {
+      val removedFromQueue = PendingCloudUploadManager.removeByRecordingId(appContext, recording.id)
+      deleteLocalHiddenCopies(recording)
+      if (removedFromQueue) {
+        repository.deleteRecording(currentUserId, recording.id)
+        _actionMessage.value = "ফোনের রেকর্ডিং মুছে ফেলা হয়েছে"
+        return@launch
+      }
+      val result = repository.deleteRecording(currentUserId, recording.id)
+      _actionMessage.value =
+        if (result.isSuccess) "রেকর্ডিং মুছে ফেলা হয়েছে"
+        else result.exceptionOrNull()?.localizedMessage ?: "মুছে ফেলা যায়নি"
+    }
+  }
+
+  fun batchAddTags(recordings: List<CallRecording>, tags: List<String>) {
+    if (recordings.isEmpty() || tags.isEmpty()) return
+    viewModelScope.launch {
+      val remoteTargets = mutableListOf<CallRecording>()
+      for (rec in recordings) {
+        if (PendingCloudUploadManager.isRecordingQueued(rec.id)) {
+          val merged = (rec.tags + tags).distinctBy { it.lowercase() }.take(10)
+          PendingCloudUploadManager.updateMetadataByRecordingId(
+            context = appContext,
+            recordingId = rec.id,
+            contactName = rec.contactName,
+            notes = rec.notes,
+            tags = merged,
+          )
+        } else {
+          remoteTargets += rec
+        }
+      }
+      if (remoteTargets.isEmpty()) {
+        _actionMessage.value = "${recordings.size}টি রেকর্ডিংয়ে ট্যাগ যুক্ত হয়েছে"
+        return@launch
+      }
+      val result = repository.batchAddTagsToRecordings(currentUserId, remoteTargets, tags)
+      _actionMessage.value =
+        if (result.isSuccess) "${recordings.size}টি রেকর্ডিংয়ে ট্যাগ যুক্ত হয়েছে"
+        else result.exceptionOrNull()?.localizedMessage ?: "ব্যাচ ট্যাগ আপডেট করা যায়নি"
+    }
+  }
+
+  fun batchDeleteRecordings(recordings: List<CallRecording>) {
+    if (recordings.isEmpty()) return
+    val deletedIdSet = recordings.map { it.id }.toSet()
+    if (playbackState.value.activeRecordingId in deletedIdSet) {
+      playbackManager.stop()
+    }
+    viewModelScope.launch {
+      val remoteIds = mutableListOf<String>()
+      recordings.forEach { rec ->
+        val wasQueued = PendingCloudUploadManager.removeByRecordingId(appContext, rec.id)
+        deleteLocalHiddenCopies(rec)
+        if (!wasQueued) remoteIds += rec.id
+      }
+      if (remoteIds.isEmpty()) {
+        _actionMessage.value = "${recordings.size}টি রেকর্ডিং মুছে ফেলা হয়েছে"
+        return@launch
+      }
+      val result = repository.batchDeleteRecordings(currentUserId, remoteIds)
+      _actionMessage.value =
+        if (result.isSuccess) "${recordings.size}টি রেকর্ডিং মুছে ফেলা হয়েছে"
+        else result.exceptionOrNull()?.localizedMessage ?: "ব্যাচ ডিলিট সম্পন্ন করা যায়নি"
+    }
+  }
+
+  private fun deleteLocalHiddenCopies(recording: CallRecording) {
+    try {
+      if (recording.localFilePath.isNotBlank()) {
+        File(recording.localFilePath).delete()
+      }
+      HiddenVaultStorage.resolvePlayableFile(
+        context = appContext,
+        localFilePath = recording.localFilePath,
+        recordingId = recording.id,
+        fileName = recording.fileName,
+      )?.delete()
+      HiddenVaultStorage.createCloudCacheVaultFile(appContext, recording.id, recording.fileName).delete()
+    } catch (_: Exception) {}
+  }
+
+  fun saveWebhookSettings(
+    webhookUrl: String,
+    authToken: String,
+    autoRecordCalls: Boolean,
+    autoUploadToWebsite: Boolean,
+    audioQuality: AudioQuality,
+  ) {
+    val trimmedUrl = webhookUrl.trim()
+    if (trimmedUrl.isNotBlank() && !WebsiteWebhookUploader.isValidHttpUrl(trimmedUrl)) {
+      _actionMessage.value = "ওয়েবসাইট URL অবশ্যই https:// বা http:// দিয়ে শুরু হতে হবে"
+      return
+    }
+    viewModelScope.launch {
+      prefsStore.webhookUrl = trimmedUrl
+      prefsStore.webhookAuthToken = authToken.trim()
+      prefsStore.autoRecordCalls = autoRecordCalls
+      prefsStore.autoUploadToWebsite = autoUploadToWebsite
+      prefsStore.audioQuality = audioQuality
+
+      val result =
+        repository.saveWebhookSettings(
+          userId = currentUserId,
+          webhookUrl = trimmedUrl,
+          authToken = authToken.trim(),
+          autoRecordCalls = autoRecordCalls,
+          autoUploadToWebsite = autoUploadToWebsite,
+          audioQuality = audioQuality,
+        )
+      registerCurrentDeviceHeartbeat(autoRecordOverride = autoRecordCalls)
+      _actionMessage.value =
+        if (result.isSuccess) "ওয়েবসাইট ও রেকর্ডিং সেটিংস ডাটাবেসে সংরক্ষিত হয়েছে"
+        else result.exceptionOrNull()?.localizedMessage ?: "সেটিংস সংরক্ষণ করা যায়নি"
+    }
+  }
+
+  fun renameDevice(deviceId: String, newName: String) {
+    val cleanName = newName.trim().take(80)
+    if (cleanName.isBlank()) {
+      _actionMessage.value = "ডিভাইসের একটি নাম লিখুন"
+      return
+    }
+    viewModelScope.launch {
+      if (deviceId == currentDeviceId) {
+        DeviceIdentityManager.saveDeviceAlias(appContext, cleanName)
+      }
+      val result = repository.renameDevice(currentUserId, deviceId, cleanName)
+      _actionMessage.value =
+        if (result.isSuccess) "ডিভাইসের নাম পরিবর্তন হয়েছে ✓"
+        else result.exceptionOrNull()?.localizedMessage ?: "ডিভাইসের নাম আপডেট করা যায়নি"
+    }
+  }
+
+  fun removeDevice(deviceId: String) {
+    if (deviceId == currentDeviceId) {
+      _actionMessage.value = "বর্তমান সক্রিয় ডিভাইসটি এখান থেকে মুছবেন না"
+      return
+    }
+    viewModelScope.launch {
+      val result = repository.removeDevice(currentUserId, deviceId)
+      _actionMessage.value =
+        if (result.isSuccess) "ডিভাইসটি অ্যাকাউন্ট তালিকা থেকে সরানো হয়েছে"
+        else result.exceptionOrNull()?.localizedMessage ?: "ডিভাইস সরানো যায়নি"
+    }
+  }
+
+  fun toggleDeviceAutoRecord(deviceId: String, enabled: Boolean) {
+    viewModelScope.launch {
+      if (deviceId == currentDeviceId) {
+        prefsStore.autoRecordCalls = enabled
+      }
+      val result = repository.toggleDeviceAutoRecord(currentUserId, deviceId, enabled)
+      _actionMessage.value =
+        if (result.isSuccess) {
+          if (enabled) "উক্ত ডিভাইসে অটো-রেকর্ড চালু করা হয়েছে ✓"
+          else "উক্ত ডিভাইসে অটো-রেকর্ড বন্ধ করা হয়েছে"
+        } else {
+          result.exceptionOrNull()?.localizedMessage ?: "ডিভাইস সেটিংস আপডেট করা যায়নি"
+        }
+    }
+  }
+
+  fun triggerRemoteDeviceSync(deviceId: String) {
+    viewModelScope.launch {
+      if (deviceId == currentDeviceId) {
+        syncDeviceCallFolderNow()
+        return@launch
+      }
+      val result = repository.triggerRemoteDeviceSync(currentUserId, deviceId)
+      _actionMessage.value =
+        if (result.isSuccess) "উক্ত ফোনে রিমোট ফোল্ডার সিঙ্ক অনুরোধ পাঠানো হয়েছে ✓"
+        else result.exceptionOrNull()?.localizedMessage ?: "সিঙ্ক অনুরোধ পাঠানো যায়নি"
+    }
+  }
+
+  fun toggleAutoRecordQuick(enabled: Boolean) {
+    prefsStore.autoRecordCalls = enabled
+    viewModelScope.launch {
+      val result = repository.toggleDeviceAutoRecord(currentUserId, currentDeviceId, enabled)
+      if (result.isFailure) {
+        registerCurrentDeviceHeartbeat(autoRecordOverride = enabled)
+      }
+      _actionMessage.value =
+        if (enabled) "এই ফোনে অটো-রেকর্ড চালু করা হয়েছে ✓"
+        else "এই ফোনে অটো-রেকর্ড বন্ধ করা হয়েছে"
+    }
+  }
+
+  fun toggleAutoSpeakerDuringCall(enabled: Boolean) {
+    prefsStore.autoSpeakerDuringCall = enabled
+    _autoSpeakerDuringCall.value = enabled
+    _actionMessage.value =
+      if (enabled) "স্পিকার অ্যাসিস্ট চালু — কল রেকর্ডে উভয় পাশের ভয়েস আরও স্পষ্ট হবে"
+      else "স্পিকার অ্যাসিস্ট বন্ধ করা হয়েছে"
+  }
+
+  fun toggleNotifyOnWebsiteSync(enabled: Boolean) {
+    prefsStore.notifyOnWebsiteSync = enabled
+    _notifyOnWebsiteSync.value = enabled
+    if (enabled) {
+      SyncNotificationHelper.ensureSyncChannel(appContext)
+      CallMonitorService.start(appContext)
+    }
+    _actionMessage.value =
+      if (enabled) "ওয়েবসাইট সিঙ্ক নোটিফিকেশন চালু হয়েছে ✓ (অ্যাপ বন্ধ থাকলেও আসবে)"
+      else "ওয়েবসাইট সিঙ্ক নোটিফিকেশন বন্ধ করা হয়েছে"
+  }
+
+  fun sendTestSyncNotification() {
+    val sent = SyncNotificationHelper.sendTestSyncNotification(appContext)
+    _actionMessage.value =
+      if (sent) "টেস্ট নোটিফিকেশন পাঠানো হয়েছে ✓"
+      else "নোটিফিকেশন অনুমতি দিন — তাহলে অ্যাপ বন্ধ থাকলেও অ্যালার্ট পাবেন"
+  }
+
+  fun sendTestBatchSyncNotification() {
+    viewModelScope.launch {
+      val batchId = "batch_test_${System.currentTimeMillis()}"
+      val devName = DeviceIdentityManager.getDeviceName(appContext)
+      val loaded = (recordingsState.value as? UiState.Success)?.data.orEmpty()
+      val sampleIds = loaded.mapNotNull { it.id.takeIf(String::isNotBlank) }.take(3).ifEmpty {
+        listOf("test_rec_1", "test_rec_2")
+      }
+      val sampleDuration = loaded.take(3).sumOf { it.durationSeconds }.coerceAtLeast(45L)
+      val sampleCaller =
+        loaded.firstOrNull()?.let { it.contactName.ifBlank { it.phoneNumber } } ?: "টেস্ট কল সিঙ্ক"
+      val activeCount = repository.getActiveDeviceCount(currentUserId)
+
+      val localOk = SyncNotificationHelper.sendTestBatchSyncNotification(appContext, activeCount)
+
+      repository.createSyncBatchNotification(
+        userId = currentUserId,
+        batchId = batchId,
+        sourceDeviceId = currentDeviceId,
+        sourceDeviceName = devName,
+        recordingIds = sampleIds,
+        recordingCount = sampleIds.size.toLong(),
+        totalDurationSeconds = sampleDuration,
+        latestCallerLabel = sampleCaller,
+        viaWebhook = true,
+        targetDeviceCount = activeCount.toLong(),
+        isTest = true,
+      )
+
+      webhookUploader.sendBatchPushNotification(
+        webhookUrl = prefsStore.webhookUrl,
+        authToken = prefsStore.webhookAuthToken,
+        userId = currentUserId,
+        batchId = batchId,
+        recordingIds = sampleIds,
+        recordingCount = sampleIds.size,
+        totalDurationSeconds = sampleDuration,
+        latestCallerLabel = sampleCaller,
+        sourceDeviceId = currentDeviceId,
+        sourceDeviceName = devName,
+        viaWebhook = true,
+        isTest = true,
+      )
+
+      _actionMessage.value =
+        if (localOk) {
+          "সব সংযুক্ত ডিভাইসে (${maxOf(activeCount, 1)}টি ক্লাউড ডিভাইস + ব্রাউজার) ব্যাচ পুশ পাঠানো হয়েছে ✓"
+        } else {
+          "নোটিফিকেশন অনুমতি দিন — তবে অন্যান্য সংযুক্ত ডিভাইস ও ব্রাউজারে ব্যাচ পুশ পাঠানো হয়েছে"
+        }
+    }
+  }
+
+  fun testWebhookConnection(webhookUrl: String, authToken: String) {
+    viewModelScope.launch {
+      _isTestingWebhook.value = true
+      val outcome = webhookUploader.testConnection(webhookUrl, authToken)
+      _lastTestResult.value =
+        if (outcome.success) {
+          "সংযোগ সফল! HTTP ${outcome.httpCode} (${outcome.durationMs} ms) — ${outcome.message}"
+        } else {
+          "সংযোগ ব্যর্থ: ${outcome.message}"
+        }
+      if (WebsiteWebhookUploader.isValidHttpUrl(webhookUrl)) {
+        repository.addUploadLog(
+          currentUserId,
+          WebhookLog(
+            userId = currentUserId,
+            recordingId = "TEST_PING",
+            fileName = "connection_test.json",
+            targetUrl = webhookUrl.trim(),
+            httpStatus = outcome.httpCode.toLong(),
+            success = outcome.success,
+            responseMessage = outcome.message,
+            durationMs = outcome.durationMs,
+          ),
+        )
+      }
+      _isTestingWebhook.value = false
+    }
+  }
+
+  fun prepareAndLaunchUninstall(
+    activityContext: Context,
+    clearLocalVault: Boolean,
+    unregisterDevice: Boolean,
+  ) {
+    viewModelScope.launch {
+      playbackManager.stop()
+      CallRecorderService.stopRecording(appContext)
+      prefsStore.autoRecordCalls = false
+      CallMonitorService.stop(appContext)
+
+      if (clearLocalVault) {
+        withContext(Dispatchers.IO) {
+          HiddenVaultStorage.clearAllHiddenFiles(appContext)
+        }
+      }
+      if (unregisterDevice) {
+        repository.removeDevice(currentUserId, currentDeviceId)
+      }
+
+      val pkgUri = Uri.fromParts("package", appContext.packageName, null)
+      AppLockController.suppressNextBackgroundLock()
+      val launched =
+        try {
+          if (Build.VERSION.SDK_INT < Build.VERSION_CODES.P) {
+            val deleteIntent =
+              Intent(Intent.ACTION_DELETE, pkgUri).apply {
+                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+              }
+            activityContext.startActivity(deleteIntent)
+          } else {
+            val detailsIntent =
+              Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, pkgUri).apply {
+                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+              }
+            activityContext.startActivity(detailsIntent)
+          }
+          true
+        } catch (_: Exception) {
+          try {
+            val fallbackIntent =
+              Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, pkgUri).apply {
+                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+              }
+            activityContext.startActivity(fallbackIntent)
+            true
+          } catch (_: Exception) {
+            false
+          }
+        }
+
+      _actionMessage.value =
+        if (launched) {
+          "ব্যাকগ্রাউন্ড মনিটর বন্ধ করা হয়েছে — এবার 'Uninstall' ট্যাপ করে অ্যাপটি মুছে ফেলুন"
+        } else {
+          "ফোনের Settings → Apps → CallSync থেকে Uninstall করতে পারবেন"
+        }
+    }
+  }
+
+  fun checkGitHubUpdate(repoInput: String) {
+    val cleanSlug = GitHubUpdateChecker.normalizeRepoSlug(repoInput)
+    if (cleanSlug == null) {
+      _updateCheckState.value =
+        GitHubUpdateUiState.Error("সঠিক GitHub রিপোজিটরি দিন (যেমন: username/callsync)")
+      return
+    }
+    prefsStore.githubRepoSlug = cleanSlug
+    _githubRepoSlug.value = cleanSlug
+    viewModelScope.launch {
+      _updateCheckState.value = GitHubUpdateUiState.Checking
+      val result = GitHubUpdateChecker.checkLatestRelease(cleanSlug)
+      _updateCheckState.value =
+        result.fold(
+          onSuccess = { GitHubUpdateUiState.Result(it) },
+          onFailure = { GitHubUpdateUiState.Error(it.message ?: "আপডেট যাচাই করা যায়নি") },
+        )
+    }
+  }
+
+  fun openGitHubReleaseInBrowser(activityContext: Context, url: String) {
+    val cleanUrl = url.trim()
+    if (!cleanUrl.startsWith("https://")) return
+    AppLockController.suppressNextBackgroundLock()
+    try {
+      val intent =
+        Intent(Intent.ACTION_VIEW, Uri.parse(cleanUrl)).apply {
+          addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        }
+      activityContext.startActivity(intent)
+    } catch (_: Exception) {
+      _actionMessage.value = "ব্রাউজার চালু করা যায়নি — লিংক: $cleanUrl"
+    }
+  }
+
+  fun onDeviceCallFolderSelected(treeUri: Uri) {
+    viewModelScope.launch {
+      _deviceFolderState.update { it.copy(isScanning = true) }
+      val label =
+        withContext(Dispatchers.IO) {
+          DeviceCallFolderImporter.persistTreePermissionAndSave(appContext, treeUri)
+        }
+      _deviceFolderState.update {
+        it.copy(
+          folderUri = treeUri.toString(),
+          folderLabel = label,
+          autoImport = true,
+        )
+      }
+      DeviceCallFolderImporter.publishConnectedFolderState(
+        appContext,
+        statusText = "ফোল্ডার যুক্ত হয়েছে ($label) — স্ক্যান চলছে...",
+      )
+      val outcome =
+        DeviceCallFolderImporter.importNewRecordings(
+          context = appContext,
+          maxFiles = 50,
+          onlyModifiedWithinMs = null,
+        )
+      DeviceCallFolderImporter.publishConnectedFolderState(
+        appContext,
+        statusText = outcome.summaryMessage,
+      )
+      _deviceFolderState.update { it.copy(isScanning = false) }
+      _actionMessage.value =
+        if (outcome.importedCount > 0) outcome.summaryMessage
+        else "ফোল্ডার যুক্ত হয়েছে ($label) ✓"
+    }
+  }
+
+  fun syncDeviceCallFolderNow() {
+    if (_deviceFolderState.value.isScanning || _deviceFolderState.value.folderUri.isBlank()) return
+    viewModelScope.launch {
+      _deviceFolderState.update { it.copy(isScanning = true) }
+      val outcome =
+        DeviceCallFolderImporter.importNewRecordings(
+          context = appContext,
+          maxFiles = 50,
+          onlyModifiedWithinMs = null,
+        )
+      DeviceCallFolderImporter.publishConnectedFolderState(
+        appContext,
+        statusText = outcome.summaryMessage,
+      )
+      _deviceFolderState.update { it.copy(isScanning = false) }
+      _actionMessage.value = outcome.summaryMessage
+    }
+  }
+
+  fun toggleAutoImportDeviceFolder(enabled: Boolean) {
+    prefsStore.autoImportDeviceCallFolder = enabled
+    _deviceFolderState.update { it.copy(autoImport = enabled) }
+    if (enabled && prefsStore.deviceCallFolderUri.isNotBlank()) {
+      CallMonitorService.start(appContext)
+      syncDeviceCallFolderNow()
+    }
+  }
+
+  fun toggleHideDeviceCallFolderNomedia(enabled: Boolean) {
+    prefsStore.hideDeviceCallFolderNomedia = enabled
+    _deviceFolderState.update { it.copy(hideFolderNomedia = enabled) }
+    val rawUri = prefsStore.deviceCallFolderUri
+    if (rawUri.isNotBlank()) {
+      viewModelScope.launch(Dispatchers.IO) {
+        val ok =
+          try {
+            val uri = Uri.parse(rawUri)
+            if (enabled) DeviceCallFolderImporter.ensureNoMediaInSafFolder(appContext, uri)
+            else DeviceCallFolderImporter.removeNoMediaFromSafFolder(appContext, uri)
+          } catch (_: Exception) {
+            false
+          }
+        _actionMessage.value =
+          when {
+            enabled && ok -> "সোর্স ফোল্ডারটি মিডিয়া প্লেয়ার থেকে লুকানো হয়েছে (.nomedia ✓)"
+            enabled -> "ফোল্ডারের ভেতর .nomedia তৈরি করা যায়নি — পরিবর্তে 'পাবলিক ফাইল মুছুন' চালু রাখতে পারেন"
+            else -> "সোর্স ফোল্ডার হাইড বন্ধ করা হয়েছে"
+          }
+      }
+    }
+  }
+
+  fun toggleMoveAndHideImportedFiles(enabled: Boolean) {
+    prefsStore.moveAndHideImportedFiles = enabled
+    _deviceFolderState.update { it.copy(moveAndHideOriginal = enabled) }
+    _actionMessage.value =
+      if (enabled) "ইম্পোর্টের পর মূল পাবলিক ফাইল নিরাপদে সরিয়ে ফেলা হবে ✓"
+      else "মূল ফাইল অপরিবর্তিত থাকবে"
+  }
+
+  fun togglePreferDeviceRecorderOverMic(enabled: Boolean) {
+    prefsStore.preferDeviceRecorderOverMic = enabled
+    _deviceFolderState.update { it.copy(preferSystemRecorderOverMic = enabled) }
+    _actionMessage.value =
+      if (enabled) "কল এলে শুধু ফোনের নিজস্ব কল রেকর্ডার থেকে অডিও নেওয়া হবে ✓"
+      else "CallSync মাইক রেকর্ডারও সক্রিয় থাকবে"
+  }
+
+  fun disconnectDeviceCallFolder() {
+    prefsStore.deviceCallFolderUri = ""
+    prefsStore.deviceCallFolderLabel = ""
+    prefsStore.preferDeviceRecorderOverMic = false
+    _deviceFolderState.value =
+      DeviceFolderUiState(
+        folderUri = "",
+        folderLabel = "",
+        autoImport = prefsStore.autoImportDeviceCallFolder,
+        hideFolderNomedia = prefsStore.hideDeviceCallFolderNomedia,
+        moveAndHideOriginal = prefsStore.moveAndHideImportedFiles,
+        preferSystemRecorderOverMic = false,
+      )
+    viewModelScope.launch {
+      repository.updateRemoteSyncState(
+        userId = currentUserId,
+        folderLabel = "",
+        status = "ফোল্ডার সংযোগ বিচ্ছিন্ন করা হয়েছে",
+        deviceId = currentDeviceId,
+        pendingBackupCount = PendingCloudUploadManager.pendingCountFlow.value.toLong(),
+      )
+    }
+    _actionMessage.value = "ডিভাইস কল ফোল্ডার সংযোগ বিচ্ছিন্ন করা হয়েছে"
+  }
+
+  fun saveSearchQuery(rawQuery: String) {
+    val clean = rawQuery.trim().take(80)
+    if (clean.isEmpty()) return
+    val next =
+      (listOf(clean) + _savedSearches.value.filterNot { it.equals(clean, ignoreCase = true) })
+        .take(15)
+    _savedSearches.value = next
+    prefsStore.setSavedSearches(currentUserId, next)
+    persistVaultPreferences(savedSearches = next)
+  }
+
+  fun removeSavedSearch(query: String) {
+    val next = _savedSearches.value.filterNot { it.equals(query, ignoreCase = true) }
+    _savedSearches.value = next
+    prefsStore.setSavedSearches(currentUserId, next)
+    persistVaultPreferences(savedSearches = next)
+  }
+
+  fun clearSavedSearches() {
+    _savedSearches.value = emptyList()
+    prefsStore.setSavedSearches(currentUserId, emptyList())
+    persistVaultPreferences(savedSearches = emptyList())
+  }
+
+  fun saveFilterTag(rawTag: String) {
+    val clean = rawTag.trim().removePrefix("#").trim().take(32)
+    if (clean.isEmpty()) return
+    val next =
+      (listOf(clean) + _savedFilterTags.value.filterNot { it.equals(clean, ignoreCase = true) })
+        .take(20)
+    _savedFilterTags.value = next
+    prefsStore.setSavedFilterTags(currentUserId, next)
+    persistVaultPreferences(savedTags = next)
+  }
+
+  fun removeSavedFilterTag(tag: String) {
+    val next = _savedFilterTags.value.filterNot { it.equals(tag, ignoreCase = true) }
+    _savedFilterTags.value = next
+    prefsStore.setSavedFilterTags(currentUserId, next)
+    persistVaultPreferences(savedTags = next)
+  }
+
+  fun clearSavedFilterTags() {
+    _savedFilterTags.value = emptyList()
+    prefsStore.setSavedFilterTags(currentUserId, emptyList())
+    persistVaultPreferences(savedTags = emptyList())
+  }
+
+  private fun persistVaultPreferences(
+    savedSearches: List<String>? = null,
+    savedTags: List<String>? = null,
+  ) {
+    pendingVaultPrefWrites += 1
+    viewModelScope.launch {
+      try {
+        repository.saveVaultFilterPreferences(
+          userId = currentUserId,
+          savedSearches = savedSearches,
+          savedTags = savedTags,
+        )
+      } finally {
+        pendingVaultPrefWrites = (pendingVaultPrefWrites - 1).coerceAtLeast(0)
+      }
+    }
+  }
+
+  fun clearMessage() {
+    _actionMessage.value = null
+    RecorderStateHolder.clearMessage()
+  }
+
+  override fun onCleared() {
+    playbackManager.stop()
+    super.onCleared()
+  }
+
+  private companion object {
+    const val TAG = "CallSyncVM"
+    const val STOP_TIMEOUT_MILLIS = 5000L
+  }
+}
