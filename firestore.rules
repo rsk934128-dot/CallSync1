@@ -201,7 +201,18 @@ service cloud.firestore {
                            incoming().keys().hasOnly(['userId', 'recordingId', 'chunkIndex', 'totalChunks', 'dataBase64', 'mimeType', 'createdAt']) &&
                            isValidAudioChunk(incoming(), userId, recordingId);
 
-          allow update: if false;
+          allow update: if isOwner(userId) &&
+                           isValidId(recordingId) &&
+                           isValidId(chunkId) &&
+                           incoming().keys().hasAll(['userId', 'recordingId', 'chunkIndex', 'totalChunks', 'dataBase64', 'mimeType', 'createdAt']) &&
+                           incoming().keys().hasOnly(['userId', 'recordingId', 'chunkIndex', 'totalChunks', 'dataBase64', 'mimeType', 'createdAt']) &&
+                           isValidAudioChunk(incoming(), userId, recordingId) &&
+                           incoming().userId == existing().userId &&
+                           incoming().recordingId == existing().recordingId &&
+                           incoming().chunkIndex == existing().chunkIndex &&
+                           incoming().totalChunks == existing().totalChunks &&
+                           incoming().mimeType == existing().mimeType &&
+                           incoming().dataBase64 == existing().dataBase64;
 
           allow delete: if isOwner(userId) && isValidId(recordingId) && isValidId(chunkId);
         }
