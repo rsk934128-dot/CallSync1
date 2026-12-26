@@ -100,6 +100,18 @@ data class CallRecording(
   @ServerTimestamp val updatedAt: Timestamp? = null,
 )
 
+fun CallRecording.hasCloudAudio(): Boolean =
+  audioChunkCount > 0L || audioUrl.isNotBlank()
+
+fun CallRecording.isCloudStorageUploaded(): Boolean =
+  UploadStatus.safeValueOf(uploadStatus) == UploadStatus.UPLOADED || hasCloudAudio()
+
+fun CallRecording.effectiveDisplayStatus(isUploading: Boolean = false): UploadStatus {
+  if (isUploading) return UploadStatus.UPLOADING
+  val raw = UploadStatus.safeValueOf(uploadStatus)
+  return if (raw == UploadStatus.PENDING && hasCloudAudio()) UploadStatus.UPLOADED else raw
+}
+
 @Keep
 @IgnoreExtraProperties
 data class RegisteredDevice(

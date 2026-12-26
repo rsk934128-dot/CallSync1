@@ -93,6 +93,7 @@ import com.example.model.DevicePlatform
 import com.example.model.RegisteredDevice
 import com.example.model.UploadStatus
 import com.example.model.UserConfig
+import com.example.model.effectiveDisplayStatus
 import com.example.recording.LiveRecorderState
 import com.example.shizuku.ShizukuUiState
 import com.example.ui.DeviceFolderUiState
@@ -193,12 +194,12 @@ fun RecorderDialerScreen(
   val totalCount = recordings.size
   val uploadedCount =
     remember(recordings) {
-      recordings.count { UploadStatus.safeValueOf(it.uploadStatus) == UploadStatus.UPLOADED }
+      recordings.count { it.effectiveDisplayStatus() == UploadStatus.UPLOADED }
     }
   val pendingCount =
     remember(recordings) {
       recordings.count {
-        val st = UploadStatus.safeValueOf(it.uploadStatus)
+        val st = it.effectiveDisplayStatus()
         st == UploadStatus.PENDING || st == UploadStatus.FAILED
       }
     }

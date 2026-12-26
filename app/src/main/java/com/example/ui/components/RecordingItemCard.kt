@@ -93,6 +93,7 @@ import androidx.compose.ui.unit.dp
 import com.example.model.CallDirection
 import com.example.model.CallRecording
 import com.example.model.UploadStatus
+import com.example.model.effectiveDisplayStatus
 import com.example.recording.AudioPlaybackManager
 import com.example.ui.screens.formatDurationMmSs
 import com.example.ui.screens.formatFileSize
@@ -148,8 +149,7 @@ fun RecordingItemCard(
   onDelete: () -> Unit,
 ) {
   val direction = CallDirection.safeValueOf(recording.callDirection)
-  val status =
-    if (isUploading) UploadStatus.UPLOADING else UploadStatus.safeValueOf(recording.uploadStatus)
+  val status = recording.effectiveDisplayStatus(isUploading)
 
   val (badgeBg, badgeFg, statusShortLabel) =
     when (status) {

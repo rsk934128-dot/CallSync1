@@ -37,6 +37,7 @@ import com.google.firebase.auth.auth
 import com.google.firebase.firestore.DocumentChange
 import com.google.firebase.firestore.FirebaseFirestore
 import com.google.firebase.firestore.ListenerRegistration
+import com.google.firebase.firestore.Query
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -632,6 +633,8 @@ class CallMonitorService : Service() {
         db.collection("users")
           .document(uid)
           .collection("sync_batches")
+          .orderBy("createdAt", Query.Direction.DESCENDING)
+          .limit(15)
           .addSnapshotListener { snap, err ->
             if (err != null || snap == null) return@addSnapshotListener
             val prefs = LocalPrefsStore(applicationContext)
@@ -707,6 +710,8 @@ class CallMonitorService : Service() {
         db.collection("users")
           .document(uid)
           .collection("recordings")
+          .orderBy("updatedAt", Query.Direction.DESCENDING)
+          .limit(25)
           .addSnapshotListener { snap, err ->
             if (err != null || snap == null) return@addSnapshotListener
             if (isInitialRecordingsSnapshot) {

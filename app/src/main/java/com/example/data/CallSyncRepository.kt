@@ -20,6 +20,7 @@ import com.google.firebase.firestore.FieldValue
 import com.google.firebase.firestore.FirebaseFirestore
 import com.google.firebase.firestore.FirebaseFirestoreException
 import com.google.firebase.firestore.MetadataChanges
+import com.google.firebase.firestore.Query
 import com.google.firebase.firestore.Source
 import com.google.firebase.firestore.snapshots
 import android.util.Base64
@@ -519,6 +520,7 @@ class CallSyncRepository(
     file: File,
     blobUrl: String = "",
     mimeType: String = "audio/mp4",
+    skipExistingChunkScan: Boolean = false,
   ): Result<Int> {
     val docPath = "users/$userId/recordings/$recordingId"
     return try {
@@ -574,11 +576,15 @@ class CallSyncRepository(
       val recRef =
         db.collection("users").document(userId).collection("recordings").document(recordingId)
       val existingChunkIds =
-        try {
-          recRef.collection("audio_chunks").get(Source.SERVER).await().documents.map { it.id }.toSet()
-        } catch (listErr: Exception) {
-          Log.w("CallSyncRepository", "Could not list existing audio chunks for $recordingId: ${listErr.message}")
+        if (skipExistingChunkScan) {
           emptySet()
+        } else {
+          try {
+            recRef.collection("audio_chunks").get(Source.SERVER).await().documents.map { it.id }.toSet()
+          } catch (listErr: Exception) {
+            Log.w("CallSyncRepository", "Could not list existing audio chunks for $recordingId: ${listErr.message}")
+            emptySet()
+          }
         }
       val actualTotal = chunks.size.coerceAtMost(maxChunks)
       for (idx in 0 until actualTotal) {
@@ -824,6 +830,8 @@ class CallSyncRepository(
       db.collection("users")
         .document(userId)
         .collection("upload_logs")
+        .orderBy("createdAt", Query.Direction.DESCENDING)
+        .limit(40)
         .snapshots()
         .map { snapshot ->
           snapshot
@@ -832,7 +840,6 @@ class CallSyncRepository(
               DocumentSnapshot.ServerTimestampBehavior.ESTIMATE,
             )
             .sortedByDescending { it.createdAt ?: Timestamp(0, 0) }
-            .take(40)
         }
         .catch { error ->
           logListenerError(error, OperationType.LIST, path, userId)

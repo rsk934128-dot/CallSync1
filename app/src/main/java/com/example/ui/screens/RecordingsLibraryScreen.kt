@@ -87,6 +87,8 @@ import com.example.R
 import com.example.model.CallRecording
 import com.example.model.RegisteredDevice
 import com.example.model.UploadStatus
+import com.example.model.effectiveDisplayStatus
+import com.example.model.isCloudStorageUploaded
 import com.example.recording.FlushProgress
 import com.example.recording.HiddenVaultStorage
 import com.example.recording.PlaybackState
@@ -357,7 +359,7 @@ fun RecordingsLibraryScreen(
           starredIds,
         ) {
           allRecordings.filter { item ->
-            val status = UploadStatus.safeValueOf(item.uploadStatus)
+            val status = item.effectiveDisplayStatus()
             val matchesFilter =
               when (selectedFilter) {
                 RecordingFilter.ALL -> true
@@ -403,20 +405,20 @@ fun RecordingsLibraryScreen(
       val pendingCount =
         remember(allRecordings) {
           allRecordings.count {
-            val st = UploadStatus.safeValueOf(it.uploadStatus)
+            val st = it.effectiveDisplayStatus()
             st == UploadStatus.PENDING || st == UploadStatus.FAILED
           }
         }
       val syncedCount =
         remember(allRecordings) {
           allRecordings.count {
-            UploadStatus.safeValueOf(it.uploadStatus) == UploadStatus.UPLOADED
+            it.effectiveDisplayStatus() == UploadStatus.UPLOADED
           }
         }
       val uploadedCloudBytes =
         remember(allRecordings) {
           allRecordings
-            .filter { UploadStatus.safeValueOf(it.uploadStatus) == UploadStatus.UPLOADED }
+            .filter { it.isCloudStorageUploaded() }
             .sumOf { it.fileSizeBytes.coerceAtLeast(0L) }
         }
       val totalDurationSeconds =

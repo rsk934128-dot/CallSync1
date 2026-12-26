@@ -178,6 +178,7 @@ class CallSyncViewModel(
   private var autoCleanupAttemptedThisSession = false
   private val cloudSyncMutex = Mutex()
   private val autoSyncedAttemptIds = HashSet<String>()
+  private val reconciledStatusIds = HashSet<String>()
   private val inFlightStarOverrides = mutableMapOf<String, Boolean>()
   private var playbackQueue: List<CallRecording> = emptyList()
   private var batchUploadJob: kotlinx.coroutines.Job? = null
@@ -459,6 +460,20 @@ class CallSyncViewModel(
   }
 
   private fun autoSyncMissingCloudChunks(recordings: List<CallRecording>) {
+    if (!PendingCloudUploadManager.isNetworkAvailable(appContext)) return
+    val hasValidWebhook = WebsiteWebhookUploader.isValidHttpUrl(prefsStore.webhookUrl.trim())
+    val staleStatusCandidates =
+      if (!hasValidWebhook) {
+        recordings.filter { rec ->
+          rec.id.isNotBlank() &&
+            (rec.audioChunkCount > 0L || rec.audioUrl.isNotBlank()) &&
+            UploadStatus.safeValueOf(rec.uploadStatus) == UploadStatus.PENDING &&
+            !reconciledStatusIds.contains(rec.id)
+        }
+      } else {
+        emptyList()
+      }
+
     val candidates =
       recordings.filter { rec ->
         rec.id.isNotBlank() &&
@@ -467,10 +482,24 @@ class CallSyncViewModel(
           !PendingCloudUploadManager.isRecordingQueued(rec.id) &&
           !autoSyncedAttemptIds.contains(rec.id)
       }
-    if (candidates.isEmpty()) return
+    if (staleStatusCandidates.isEmpty() && candidates.isEmpty()) return
 
     viewModelScope.launch {
       cloudSyncMutex.withLock {
+        val targetUrl = prefsStore.webhookUrl.trim()
+        for (rec in staleStatusCandidates) {
+          if (reconciledStatusIds.contains(rec.id)) continue
+          reconciledStatusIds.add(rec.id)
+          repository.updateRecordingUploadStatus(
+            userId = currentUserId,
+            recordingId = rec.id,
+            status = UploadStatus.UPLOADED,
+            endpoint = targetUrl,
+            httpCode = 200,
+            serverResponse = "ক্লাউড ভল্টে অডিও সিঙ্ক সম্পন্ন ✓",
+            uploadedAtEpochMs = rec.uploadedAtEpochMs.takeIf { it > 0L } ?: System.currentTimeMillis(),
+          )
+        }
         for (rec in candidates) {
           if (autoSyncedAttemptIds.contains(rec.id)) continue
           val localFile =
@@ -481,12 +510,27 @@ class CallSyncViewModel(
               fileName = rec.fileName,
             ) ?: continue
           autoSyncedAttemptIds.add(rec.id)
-          repository.syncRecordingAudioChunks(
-            userId = currentUserId,
-            recordingId = rec.id,
-            file = localFile,
-            mimeType = rec.audioMimeType.ifBlank { "audio/mp4" },
-          )
+          val chunkRes =
+            repository.syncRecordingAudioChunks(
+              userId = currentUserId,
+              recordingId = rec.id,
+              file = localFile,
+              mimeType = rec.audioMimeType.ifBlank { "audio/mp4" },
+            )
+          if (chunkRes.isSuccess && !hasValidWebhook &&
+            UploadStatus.safeValueOf(rec.uploadStatus) == UploadStatus.PENDING
+          ) {
+            reconciledStatusIds.add(rec.id)
+            repository.updateRecordingUploadStatus(
+              userId = currentUserId,
+              recordingId = rec.id,
+              status = UploadStatus.UPLOADED,
+              endpoint = targetUrl,
+              httpCode = 200,
+              serverResponse = "ক্লাউড ভল্টে অডিও সিঙ্ক সম্পন্ন ✓",
+              uploadedAtEpochMs = System.currentTimeMillis(),
+            )
+          }
         }
       }
     }
@@ -1012,12 +1056,14 @@ class CallSyncViewModel(
       if (hasQueue) {
         flushedCount = PendingCloudUploadManager.flushPendingUploads(appContext, forceRetry = true)
       }
+      val hasValidWebhook = WebsiteWebhookUploader.isValidHttpUrl(prefsStore.webhookUrl.trim())
       val remainingRemote =
         recordings.filter {
+          val st = UploadStatus.safeValueOf(it.uploadStatus)
+          val needsChunks = it.audioChunkCount == 0L && it.audioUrl.isBlank()
+          val needsWebhook = hasValidWebhook && (st == UploadStatus.PENDING || st == UploadStatus.FAILED)
           !PendingCloudUploadManager.isRecordingQueued(it.id) &&
-            (UploadStatus.safeValueOf(it.uploadStatus) == UploadStatus.PENDING ||
-              UploadStatus.safeValueOf(it.uploadStatus) == UploadStatus.FAILED ||
-              (it.audioChunkCount == 0L && it.audioUrl.isBlank()))
+            (needsChunks || needsWebhook || st == UploadStatus.FAILED)
         }
       if (remainingRemote.isNotEmpty()) {
         uploadAllPending(remainingRemote)
@@ -1088,8 +1134,17 @@ class CallSyncViewModel(
             mimeType = recording.audioMimeType.ifBlank { "audio/mp4" },
           )
         if (!WebsiteWebhookUploader.isValidHttpUrl(targetUrl)) {
-          _uploadingIds.update { it - recording.id }
           if (chunkRes.isSuccess) {
+            reconciledStatusIds.add(recording.id)
+            repository.updateRecordingUploadStatus(
+              userId = currentUserId,
+              recordingId = recording.id,
+              status = UploadStatus.UPLOADED,
+              endpoint = targetUrl,
+              httpCode = 200,
+              serverResponse = "ক্লাউড ভল্টে অডিও সিঙ্ক সম্পন্ন ✓",
+              uploadedAtEpochMs = System.currentTimeMillis(),
+            )
             SyncNotificationHelper.notifyRecordingReachedWebsite(
               context = appContext,
               recordingId = recording.id,
@@ -1101,6 +1156,7 @@ class CallSyncViewModel(
               viaWebhook = false,
             )
           }
+          _uploadingIds.update { it - recording.id }
           _actionMessage.value =
             if (chunkRes.isSuccess) "অডিও ওয়েবসাইট ক্লাউড ভল্টে সিঙ্ক হয়েছে ✓"
             else chunkRes.exceptionOrNull()?.localizedMessage ?: "ক্লাউড সিঙ্ক ব্যর্থ হয়েছে"
@@ -1241,6 +1297,16 @@ class CallSyncViewModel(
 
             if (!hasValidWebhook) {
               if (chunksReady) {
+                reconciledStatusIds.add(recording.id)
+                repository.updateRecordingUploadStatus(
+                  userId = currentUserId,
+                  recordingId = recording.id,
+                  status = UploadStatus.UPLOADED,
+                  endpoint = targetUrl,
+                  httpCode = 200,
+                  serverResponse = "ক্লাউড ভল্টে অডিও সিঙ্ক সম্পন্ন ✓",
+                  uploadedAtEpochMs = System.currentTimeMillis(),
+                )
                 succeeded += (recording to false)
               }
               continue

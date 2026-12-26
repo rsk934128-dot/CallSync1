@@ -382,6 +382,7 @@ object PendingCloudUploadManager {
                 starred = item.starred,
               )
 
+            var freshlyCreatedDoc = false
             if (!item.recordCreated) {
               val createRes =
                 withTimeoutOrNull(NETWORK_OP_TIMEOUT_MS) {
@@ -402,6 +403,7 @@ object PendingCloudUploadManager {
                 if (!isNetworkAvailable(appCtx)) break
                 continue
               }
+              freshlyCreatedDoc = true
               item = item.copy(recordCreated = true, syncAttempts = 0, lastAttemptEpochMs = 0L)
               updateItem(appCtx, item)
             }
@@ -414,6 +416,7 @@ object PendingCloudUploadManager {
                     recordingId = item.targetRecordingId,
                     file = localFile,
                     mimeType = item.audioMimeType,
+                    skipExistingChunkScan = freshlyCreatedDoc,
                   )
                 }
               if (chunkRes == null || chunkRes.isFailure) {

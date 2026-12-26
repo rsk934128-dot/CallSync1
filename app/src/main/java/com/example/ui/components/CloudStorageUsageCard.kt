@@ -55,7 +55,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.example.model.CallRecording
 import com.example.model.RegisteredDevice
-import com.example.model.UploadStatus
+import com.example.model.isCloudStorageUploaded
 import com.example.ui.screens.formatFileSize
 import com.example.ui.theme.AmberContainer
 import com.example.ui.theme.AmberWarning
@@ -150,9 +150,8 @@ fun computeCloudStorageMetrics(
       agg.deviceName = resolvedName
     }
 
-    val status = UploadStatus.safeValueOf(rec.uploadStatus)
     val sizeBytes = rec.fileSizeBytes.coerceAtLeast(0L)
-    if (status == UploadStatus.UPLOADED) {
+    if (rec.isCloudStorageUploaded()) {
       totalUploadedBytes += sizeBytes
       totalUploadedCount += 1
       agg.uploadedBytes += sizeBytes
