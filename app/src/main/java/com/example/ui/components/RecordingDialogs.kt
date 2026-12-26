@@ -63,8 +63,9 @@ fun EditRecordingDialog(
   recording: CallRecording,
   suggestedTags: List<String>,
   onDismiss: () -> Unit,
-  onSave: (contactName: String, notes: String, tags: List<String>) -> Unit,
+  onSave: (phoneNumber: String, contactName: String, notes: String, tags: List<String>) -> Unit,
 ) {
+  var phoneNumber by remember(recording.id) { mutableStateOf(recording.phoneNumber) }
   var contactName by remember(recording.id) { mutableStateOf(recording.contactName) }
   var notes by remember(recording.id) { mutableStateOf(recording.notes) }
   var tags by remember(recording.id) { mutableStateOf(recording.tags) }
@@ -72,15 +73,23 @@ fun EditRecordingDialog(
 
   AlertDialog(
     onDismissRequest = onDismiss,
-    title = { Text("নোট, ট্যাগ ও কলের তথ্য") },
+    title = { Text("নম্বর, নোট ও ট্যাগ সম্পাদনা") },
     text = {
       Column(
         modifier = Modifier.verticalScroll(rememberScrollState()),
         verticalArrangement = Arrangement.spacedBy(10.dp),
       ) {
         OutlinedTextField(
+          value = phoneNumber,
+          onValueChange = { if (it.length <= 60) phoneNumber = it },
+          label = { Text("ফোন নম্বর") },
+          placeholder = { Text("যেমন: 017XXXXXXXX") },
+          singleLine = true,
+          modifier = Modifier.fillMaxWidth().testTag("edit_phone_number_input"),
+        )
+        OutlinedTextField(
           value = contactName,
-          onValueChange = { contactName = it },
+          onValueChange = { if (it.length <= 100) contactName = it },
           label = { Text("নাম / শিরোনাম") },
           singleLine = true,
           modifier = Modifier.fillMaxWidth().testTag("edit_recording_name_input"),
@@ -181,7 +190,8 @@ fun EditRecordingDialog(
     confirmButton = {
       Button(
         onClick = {
-          onSave(contactName, notes, mergeTagInputs(tags, newTagInput))
+          val resolvedPhone = phoneNumber.trim().take(60).ifBlank { recording.phoneNumber }
+          onSave(resolvedPhone, contactName, notes, mergeTagInputs(tags, newTagInput))
         },
         modifier = Modifier.testTag("save_recording_details_button"),
       ) {

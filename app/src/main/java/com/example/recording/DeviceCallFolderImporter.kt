@@ -521,6 +521,8 @@ object DeviceCallFolderImporter {
 
         var importedCount = 0
         var hiddenOriginalsCount = 0
+        var skippedShortCount = 0
+        val minDurationSec = prefs.minRecordingDurationSeconds
 
         for (candidate in candidates) {
           val docUri = DocumentsContract.buildDocumentUriUsingTree(treeUri, candidate.docId)
@@ -561,6 +563,17 @@ object DeviceCallFolderImporter {
           val finalMimeType = compatResult.mimeType
 
           val durationSec = extractDurationSeconds(finalVaultFile)
+          if (minDurationSec > 0 && durationSec in 1L until minDurationSec.toLong()) {
+            try {
+              finalVaultFile.delete()
+              if (rawVaultFile.absolutePath != finalVaultFile.absolutePath) {
+                rawVaultFile.delete()
+              }
+            } catch (_: Exception) {}
+            prefs.markDeviceFileImported(candidate.signatureKey)
+            skippedShortCount += 1
+            continue
+          }
           val parsed = parsePhoneAndContactFromFilename(candidate.displayName)
           val folderCategory = candidate.folderCategory.trim().take(32)
           val folderLower = folderCategory.lowercase(Locale.US)
@@ -662,16 +675,20 @@ object DeviceCallFolderImporter {
 
         val remainingNote =
           if (remainingCount > 0) " (আরও ${remainingCount}টি বাকি আছে — স্বয়ংক্রিয়ভাবে চলবে)" else ""
+        val skippedNote =
+          if (skippedShortCount > 0) " • ${skippedShortCount}টি ছোট কল বাদ" else ""
         val summary =
           when {
             importedCount > 0 && uploadedNow > 0 && hiddenOriginalsCount > 0 ->
-              "${uploadedNow}টি নতুন রেকর্ডিং ওয়েবসাইটে পাঠানো হয়েছে ও পাবলিক ফাইল লুকানো হয়েছে ✓$remainingNote"
+              "${uploadedNow}টি নতুন রেকর্ডিং ওয়েবসাইটে পাঠানো হয়েছে ও পাবলিক ফাইল লুকানো হয়েছে ✓$skippedNote$remainingNote"
             importedCount > 0 && uploadedNow > 0 ->
-              "${uploadedNow}টি নতুন রেকর্ডিং ওয়েবসাইটে স্বয়ংক্রিয়ভাবে আপলোড হয়েছে ✓$remainingNote"
+              "${uploadedNow}টি নতুন রেকর্ডিং ওয়েবসাইটে স্বয়ংক্রিয়ভাবে আপলোড হয়েছে ✓$skippedNote$remainingNote"
             importedCount > 0 && queuedRemaining > 0 ->
-              "${importedCount}টি নতুন রেকর্ডিং অফলাইন ভল্টে ব্যাকআপ হয়েছে (${queuedRemaining}টি অপেক্ষমাণ — ইন্টারনেট চালু হলেই ওয়েবসাইটে যাবে) ✓$remainingNote"
+              "${importedCount}টি নতুন রেকর্ডিং অফলাইন ভল্টে ব্যাকআপ হয়েছে (${queuedRemaining}টি অপেক্ষমাণ — ইন্টারনেট চালু হলেই ওয়েবসাইটে যাবে) ✓$skippedNote$remainingNote"
             importedCount > 0 ->
-              "${importedCount}টি নতুন রেকর্ডিং গোপন ভল্টে সংরক্ষিত হয়েছে ✓$remainingNote"
+              "${importedCount}টি নতুন রেকর্ডিং গোপন ভল্টে সংরক্ষিত হয়েছে ✓$skippedNote$remainingNote"
+            skippedShortCount > 0 ->
+              "${skippedShortCount}টি ছোট কল (${minDurationSec}s-এর কম) রুল অনুযায়ী বাদ দেওয়া হয়েছে$remainingNote"
             else ->
               "নতুন রেকর্ডিং ইম্পোর্ট করা যায়নি — ফোল্ডার অনুমতি যাচাই করুন"
           }
@@ -839,13 +856,54 @@ object DeviceCallFolderImporter {
 
   private fun parsePhoneAndContactFromFilename(fileName: String): Pair<String, String> {
     val base = fileName.substringBeforeLast('.')
-    val phoneRegex = Regex("(\\+?\\d[\\d\\s-]{5,14}\\d)")
-    val phoneMatch = phoneRegex.find(base)?.value?.replace(Regex("[\\s-]"), "") ?: ""
     val parenName =
       Regex("\\(([^()0-9+][^()]{1,40})\\)").find(base)?.groupValues?.getOrNull(1)?.trim() ?: ""
     val atName =
       Regex("Call@([^(@_]+)").find(base)?.groupValues?.getOrNull(1)?.trim() ?: ""
     val contact = parenName.ifBlank { atName }
-    return phoneMatch to contact
+
+    // Inspect token-by-token so OPPO/ColorOS names like "01328447970-2612191529" don't merge the
+    // hyphen and standalone timestamps like "2612191529" aren't mistaken for phone numbers.
+    val tokens = base.split(Regex("[\\s_\\-()]+")).map { it.trim() }.filter { it.isNotEmpty() }
+    val validPhones =
+      tokens.mapNotNull { token ->
+        val cleaned = token.filter { it.isDigit() || it == '+' }
+        val digitsOnly = cleaned.filter { it.isDigit() }
+        if (digitsOnly.length < 7 || digitsOnly.length > 15) return@mapNotNull null
+        if (looksLikeTimestamp(digitsOnly) && !cleaned.startsWith("+")) return@mapNotNull null
+        cleaned
+      }
+    val preferredPhone =
+      validPhones.firstOrNull { it.startsWith("+") || it.startsWith("01") || it.startsWith("880") }
+        ?: validPhones.firstOrNull()
+        ?: ""
+    return preferredPhone to contact
+  }
+
+  private fun looksLikeTimestamp(digits: String): Boolean {
+    // Matches YYMMDDHHMM (10), YYMMDDHHMMSS (12), YYYYMMDDHHMM (12), YYYYMMDDHHMMSS (14)
+    if (digits.length == 10 && digits.startsWith("2")) {
+      val mm = digits.substring(2, 4).toIntOrNull() ?: 99
+      val dd = digits.substring(4, 6).toIntOrNull() ?: 99
+      val hh = digits.substring(6, 8).toIntOrNull() ?: 99
+      val min = digits.substring(8, 10).toIntOrNull() ?: 99
+      return mm in 1..12 && dd in 1..31 && hh in 0..23 && min in 0..59
+    }
+    if (digits.length == 12 && digits.startsWith("20")) {
+      val mm = digits.substring(4, 6).toIntOrNull() ?: 99
+      val dd = digits.substring(6, 8).toIntOrNull() ?: 99
+      val hh = digits.substring(8, 10).toIntOrNull() ?: 99
+      val min = digits.substring(10, 12).toIntOrNull() ?: 99
+      return mm in 1..12 && dd in 1..31 && hh in 0..23 && min in 0..59
+    }
+    if (digits.length == 14 && digits.startsWith("20")) {
+      val mm = digits.substring(4, 6).toIntOrNull() ?: 99
+      val dd = digits.substring(6, 8).toIntOrNull() ?: 99
+      val hh = digits.substring(8, 10).toIntOrNull() ?: 99
+      val min = digits.substring(10, 12).toIntOrNull() ?: 99
+      val sec = digits.substring(12, 14).toIntOrNull() ?: 99
+      return mm in 1..12 && dd in 1..31 && hh in 0..23 && min in 0..59 && sec in 0..59
+    }
+    return false
   }
 }

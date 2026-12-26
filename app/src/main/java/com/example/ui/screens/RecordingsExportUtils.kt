@@ -112,10 +112,13 @@ internal fun formatTotalDurationSummary(totalSeconds: Long): String {
 }
 
 internal fun formatFileSize(bytes: Long): String {
-  if (bytes < 1024L) return "$bytes B"
-  val kb = bytes / 1024.0
+  val safeBytes = bytes.coerceAtLeast(0L)
+  if (safeBytes < 1024L) return "$safeBytes B"
+  val kb = safeBytes / 1024.0
   if (kb < 1024.0) return String.format(Locale.US, "%.1f KB", kb)
-  return String.format(Locale.US, "%.2f MB", kb / 1024.0)
+  val mb = kb / 1024.0
+  if (mb < 1024.0) return String.format(Locale.US, "%.2f MB", mb)
+  return String.format(Locale.US, "%.2f GB", mb / 1024.0)
 }
 
 internal fun formatExportDuration(seconds: Long): String {

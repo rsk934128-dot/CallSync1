@@ -127,6 +127,14 @@ object CallStateCoordinator {
       return
     }
 
+    if (!CallSyncCallAccessibilityService.isBound()) {
+      val listedInSettings = CallSyncCallAccessibilityService.isEnabledInSettings(appCtx)
+      SyncNotificationHelper.notifyAccessibilityDropped(
+        context = appCtx,
+        wasListedInSettings = listedInSettings,
+      )
+    }
+
     Log.d(TAG, "Starting auto call recording via $source: $phoneNumber ($direction)")
     CallRecorderService.startRecording(
       context = appCtx,

@@ -198,6 +198,14 @@ fun AuthenticatedCallSyncShell(
   val storageSummary by vm.storageSummary.collectAsStateWithLifecycle()
   val isCleaningStorage by vm.isCleaningStorage.collectAsStateWithLifecycle()
   val sharingRecordingId by vm.sharingRecordingId.collectAsStateWithLifecycle()
+  val queuedUploadCount by vm.pendingQueueCount.collectAsStateWithLifecycle()
+  val flushProgress by vm.flushProgress.collectAsStateWithLifecycle()
+  val lastSyncError by vm.lastSyncError.collectAsStateWithLifecycle()
+  val isOnline by vm.isOnlineFlow.collectAsStateWithLifecycle()
+  val isExportingCsv by vm.isExportingCsv.collectAsStateWithLifecycle()
+  val downloadAllProgress by vm.downloadAllProgress.collectAsStateWithLifecycle()
+  val minRecordingDurationSeconds by vm.minRecordingDurationSeconds.collectAsStateWithLifecycle()
+  val cloudStorageQuotaMb by vm.cloudStorageQuotaMb.collectAsStateWithLifecycle()
 
   val requiredPermissions =
     remember {
@@ -500,7 +508,9 @@ fun AuthenticatedCallSyncShell(
         )
       },
       floatingActionButton = {
-        if (currentRoute == AppDestination.RECORDINGS.route) {
+        val showMiniPlayer =
+          playbackState.activeRecordingId != null || playbackState.loadingRecordingId != null
+        if (currentRoute == AppDestination.RECORDINGS.route && !showMiniPlayer) {
           FloatingActionButton(
             onClick = { navigateToTab(AppDestination.RECORDER) },
             containerColor = EmeraldPrimary,
@@ -668,6 +678,10 @@ fun AuthenticatedCallSyncShell(
                 onDisconnectDeviceCallFolder = { vm.disconnectDeviceCallFolder() },
                 onToggleAutoRecord = { vm.toggleAutoRecordQuick(it) },
                 onToggleAutoSpeaker = { vm.toggleAutoSpeakerDuringCall(it) },
+                minRecordingDurationSeconds = minRecordingDurationSeconds,
+                onSelectMinRecordingDuration = { vm.setMinRecordingDurationSeconds(it) },
+                cloudStorageQuotaMb = cloudStorageQuotaMb,
+                onCycleCloudStorageQuotaMb = { vm.cycleCloudStorageQuotaMb() },
                 onRenameDevice = { id, newName -> vm.renameDevice(id, newName) },
                 onRemoveDevice = { id -> vm.removeDevice(id) },
                 onToggleDeviceAutoRecord = { id, enabled -> vm.toggleDeviceAutoRecord(id, enabled) },
@@ -699,7 +713,15 @@ fun AuthenticatedCallSyncShell(
                 storageSummary = storageSummary,
                 autoDeleteAfter30Days = autoDeleteAfter30Days,
                 isCleaningStorage = isCleaningStorage,
+                cloudStorageQuotaMb = cloudStorageQuotaMb,
+                onCycleCloudStorageQuotaMb = { vm.cycleCloudStorageQuotaMb() },
                 sharingRecordingId = sharingRecordingId,
+                queuedUploadCount = queuedUploadCount,
+                flushProgress = flushProgress,
+                lastSyncError = lastSyncError,
+                isOnline = isOnline,
+                isExportingCsv = isExportingCsv,
+                downloadAllProgress = downloadAllProgress,
                 devices = devicesList,
                 currentDeviceId = vm.currentDeviceId,
                 requestedDeviceFilter = requestedDeviceFilter,
@@ -716,14 +738,25 @@ fun AuthenticatedCallSyncShell(
                 onRunStorageCleanup = { vm.runManualStorageCleanup(it) },
                 onShareRecording = { vm.shareRecording(context, it) },
                 onTogglePlay = { vm.togglePlay(it) },
+                onPlayWithQueue = { rec, queue -> vm.togglePlay(rec, queue) },
+                onSkipPrevious = { vm.playPreviousInQueue() },
+                onSkipNext = { vm.playNextInQueue() },
+                onToggleAutoPlayNext = { vm.toggleAutoPlayNext() },
+                onCycleRepeatMode = { vm.cycleRepeatMode() },
+                onStopPlayback = { vm.stopPlayback() },
                 onSeekAudio = { vm.seekAudio(it) },
                 onSkipAudio = { vm.skipAudio(it) },
                 onCyclePlaybackSpeed = { vm.cyclePlaybackSpeed() },
                 onToggleSpeechBoost = { vm.toggleSpeechBoost() },
                 onUploadOne = { vm.uploadRecordingToWebsite(it) },
                 onUploadAllPending = { vm.uploadAllPending(it) },
-                onEditDetails = { id, name, notes, tags ->
-                  vm.updateRecordingDetails(id, name, notes, tags)
+                onRetryAllPending = { vm.retryAllPendingUploads(it) },
+                onExportCsvReport = { recs, resolver ->
+                  vm.exportCsvReport(context, recs, resolver)
+                },
+                onDownloadAllRecent = { vm.downloadRecentCloudRecordings(it) },
+                onEditDetails = { id, phoneNumber, name, notes, tags ->
+                  vm.updateRecordingDetails(id, name, notes, tags, phoneNumber)
                 },
                 onDeleteRecording = { vm.deleteRecording(it) },
                 onBatchAddTags = { recs, tags -> vm.batchAddTags(recs, tags) },

@@ -21,6 +21,9 @@ val AmberContainer = Color(0xFF3D2B07)
 val CoralError = Color(0xFFEF4444)
 val CoralContainer = Color(0xFF451218)
 
+val VioletAccent = Color(0xFFA78BFA)
+val VioletContainer = Color(0xFF281F4A)
+
 val TextPrimary = Color(0xFFF1F5F9)
 val TextSecondary = Color(0xFF94A3B8)
 val TextMuted = Color(0xFF64748B)

@@ -23,6 +23,26 @@ class LocalPrefsStore(context: Context) {
     get() = prefs.getBoolean(KEY_AUTO_SPEAKER, true)
     set(value) = prefs.edit().putBoolean(KEY_AUTO_SPEAKER, value).apply()
 
+  var lastWorkingCallAudioSource: String
+    get() = prefs.getString(KEY_LAST_WORKING_AUDIO_SOURCE, "") ?: ""
+    set(value) = prefs.edit().putString(KEY_LAST_WORKING_AUDIO_SOURCE, value.trim()).apply()
+
+  var minRecordingDurationSeconds: Int
+    get() = prefs.getInt(KEY_MIN_RECORDING_DURATION_SEC, 0).coerceIn(0, 120)
+    set(value) = prefs.edit().putInt(KEY_MIN_RECORDING_DURATION_SEC, value.coerceIn(0, 120)).apply()
+
+  var autoPlayNextRecording: Boolean
+    get() = prefs.getBoolean(KEY_AUTO_PLAY_NEXT, true)
+    set(value) = prefs.edit().putBoolean(KEY_AUTO_PLAY_NEXT, value).apply()
+
+  var playbackRepeatMode: String
+    get() = prefs.getString(KEY_PLAYBACK_REPEAT_MODE, "OFF") ?: "OFF"
+    set(value) = prefs.edit().putString(KEY_PLAYBACK_REPEAT_MODE, value).apply()
+
+  var cloudStorageQuotaMb: Int
+    get() = prefs.getInt(KEY_CLOUD_STORAGE_QUOTA_MB, 500).coerceIn(100, 10240)
+    set(value) = prefs.edit().putInt(KEY_CLOUD_STORAGE_QUOTA_MB, value.coerceIn(100, 10240)).apply()
+
   var autoUploadToWebsite: Boolean
     get() = prefs.getBoolean(KEY_AUTO_UPLOAD, true)
     set(value) = prefs.edit().putBoolean(KEY_AUTO_UPLOAD, value).apply()
@@ -175,6 +195,10 @@ class LocalPrefsStore(context: Context) {
     get() = prefs.getLong(KEY_LAST_AUTO_CLEANUP_MS, 0L)
     set(value) = prefs.edit().putLong(KEY_LAST_AUTO_CLEANUP_MS, value).apply()
 
+  var lastAccessibilityAlertEpochMs: Long
+    get() = prefs.getLong(KEY_LAST_ACCESSIBILITY_ALERT_MS, 0L)
+    set(value) = prefs.edit().putLong(KEY_LAST_ACCESSIBILITY_ALERT_MS, value).apply()
+
   fun getStarredRecordingIds(userId: String): Set<String> {
     if (userId.isBlank()) return emptySet()
     val raw = prefs.getString("${KEY_STARRED_IDS_PREFIX}$userId", null) ?: return emptySet()
@@ -209,13 +233,27 @@ class LocalPrefsStore(context: Context) {
     return next
   }
 
+  fun setStarredRecordingIds(userId: String, ids: Set<String>) {
+    if (userId.isBlank()) return
+    val arr = JSONArray()
+    ids.asSequence().map { it.trim() }.filter { it.isNotEmpty() }.distinct().forEach { arr.put(it) }
+    prefs.edit().putString("${KEY_STARRED_IDS_PREFIX}$userId", arr.toString()).apply()
+  }
+
+  fun setRecordingStarred(userId: String, recordingId: String, starred: Boolean): Set<String> {
+    if (userId.isBlank() || recordingId.isBlank()) return getStarredRecordingIds(userId)
+    val cleanId = recordingId.trim()
+    val next = LinkedHashSet(getStarredRecordingIds(userId))
+    if (starred) next.add(cleanId) else next.remove(cleanId)
+    setStarredRecordingIds(userId, next)
+    return next
+  }
+
   fun removeStarredRecording(userId: String, recordingId: String): Set<String> {
     if (userId.isBlank() || recordingId.isBlank()) return getStarredRecordingIds(userId)
     val next = LinkedHashSet(getStarredRecordingIds(userId))
     if (next.remove(recordingId.trim())) {
-      val arr = JSONArray()
-      next.forEach { arr.put(it) }
-      prefs.edit().putString("${KEY_STARRED_IDS_PREFIX}$userId", arr.toString()).apply()
+      setStarredRecordingIds(userId, next)
     }
     return next
   }
@@ -445,6 +483,7 @@ class LocalPrefsStore(context: Context) {
     private const val PREFS_NAME = "callsync_prefs"
     private const val KEY_AUTO_RECORD = "auto_record_calls"
     private const val KEY_AUTO_SPEAKER = "auto_speaker_during_call"
+    private const val KEY_LAST_WORKING_AUDIO_SOURCE = "last_working_call_audio_source"
     private const val KEY_AUTO_UPLOAD = "auto_upload_website"
     private const val KEY_WEBHOOK_URL = "webhook_url"
     private const val KEY_WEBHOOK_TOKEN = "webhook_auth_token"
@@ -476,6 +515,11 @@ class LocalPrefsStore(context: Context) {
     private const val KEY_NOTIFY_WEBSITE_SYNC = "callsync_notify_website_sync"
     private const val KEY_AUTO_DELETE_UNSTARRED_30D = "callsync_auto_delete_unstarred_30d"
     private const val KEY_LAST_AUTO_CLEANUP_MS = "callsync_last_auto_cleanup_ms"
+    private const val KEY_LAST_ACCESSIBILITY_ALERT_MS = "callsync_last_accessibility_alert_ms"
+    private const val KEY_MIN_RECORDING_DURATION_SEC = "callsync_min_recording_duration_sec"
+    private const val KEY_AUTO_PLAY_NEXT = "callsync_auto_play_next"
+    private const val KEY_PLAYBACK_REPEAT_MODE = "callsync_playback_repeat_mode"
+    private const val KEY_CLOUD_STORAGE_QUOTA_MB = "callsync_cloud_storage_quota_mb"
     private const val KEY_STARRED_IDS_PREFIX = "callsync_starred_ids_"
     private const val KEY_SAVED_SEARCHES_PREFIX = "callsync_saved_searches_"
     private const val KEY_SAVED_TAGS_PREFIX = "callsync_saved_tags_"

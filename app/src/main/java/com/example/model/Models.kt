@@ -95,6 +95,7 @@ data class CallRecording(
   val audioMimeType: String = "audio/mp4",
   val deviceId: String = "",
   val deviceName: String = "",
+  @get:PropertyName("starred") @PropertyName("starred") val starred: Boolean = false,
   @ServerTimestamp val createdAt: Timestamp? = null,
   @ServerTimestamp val updatedAt: Timestamp? = null,
 )

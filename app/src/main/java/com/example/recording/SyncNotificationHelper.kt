@@ -25,15 +25,20 @@ import java.util.Locale
  */
 object SyncNotificationHelper {
   const val SYNC_CHANNEL_ID = "callsync_website_sync_channel"
+  const val HEALTH_CHANNEL_ID = "callsync_health_alert_channel"
   const val EXTRA_OPEN_TAB = "extra_open_tab"
   const val EXTRA_RECORDING_ID = "extra_recording_id"
   const val TAB_RECORDINGS = "recordings"
 
   private const val DEFAULT_WEBSITE_VAULT_URL = "https://callsync-ten.vercel.app/#cloud-vault"
   private const val EMERALD_ACCENT_ARGB = 0xFF10B981.toInt()
+  private const val AMBER_ACCENT_ARGB = 0xFFF59E0B.toInt()
   private const val BATCH_NOTIFICATION_ID = 5001
   private const val TEST_NOTIFICATION_ID = 5002
   private const val TEST_BATCH_NOTIFICATION_ID = 5003
+  private const val ACCESSIBILITY_ALERT_NOTIFICATION_ID = 5010
+  private const val SILENT_CALL_ALERT_NOTIFICATION_ID = 5011
+  private const val ACCESSIBILITY_ALERT_THROTTLE_MS = 10 * 60 * 1000L
 
   fun hasNotificationPermission(context: Context): Boolean {
     return Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU ||
@@ -64,6 +69,139 @@ object SyncNotificationHelper {
           }
       manager.createNotificationChannel(channel)
     }
+  }
+
+  private fun ensureHealthChannel(context: Context) {
+    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+      val manager = context.getSystemService(NotificationManager::class.java) ?: return
+      if (manager.getNotificationChannel(HEALTH_CHANNEL_ID) != null) return
+      val channel =
+        NotificationChannel(
+          HEALTH_CHANNEL_ID,
+          "কল রেকর্ডিং স্বাস্থ্য সতর্কতা",
+          NotificationManager.IMPORTANCE_HIGH,
+        ).apply {
+          description = "Accessibility বন্ধ হয়ে গেলে বা কল অডিও নীরব থাকলে সতর্কতা দেয়।"
+          enableLights(true)
+          lightColor = AMBER_ACCENT_ARGB
+          enableVibration(true)
+          setShowBadge(true)
+        }
+      manager.createNotificationChannel(channel)
+    }
+  }
+
+  fun notifyAccessibilityDropped(
+    context: Context,
+    wasListedInSettings: Boolean,
+  ) {
+    val appCtx = context.applicationContext
+    if (!hasNotificationPermission(appCtx)) return
+    val prefs = LocalPrefsStore(appCtx)
+    val now = System.currentTimeMillis()
+    if (now - prefs.lastAccessibilityAlertEpochMs < ACCESSIBILITY_ALERT_THROTTLE_MS) return
+    prefs.lastAccessibilityAlertEpochMs = now
+
+    ensureHealthChannel(appCtx)
+    val manager = appCtx.getSystemService(NotificationManager::class.java) ?: return
+
+    val title =
+      if (wasListedInSettings) "CallSync Accessibility বন্ধ হয়ে গেছে"
+      else "কল অডিও সহায়ক (Accessibility) চালু নেই"
+    val shortText =
+      if (wasListedInSettings) "সেটিংস থেকে CallSync সুইচ Off → On করে Auto-Launch চালু করুন"
+      else "স্পষ্ট কল রেকর্ডের জন্য Accessibility চালু করুন অথবা ফোল্ডার সিঙ্ক ব্যবহার করুন"
+
+    val openAccessibility =
+      Intent(android.provider.Settings.ACTION_ACCESSIBILITY_SETTINGS).apply {
+        addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+      }
+    val openAccPending =
+      PendingIntent.getActivity(
+        appCtx,
+        ACCESSIBILITY_ALERT_NOTIFICATION_ID,
+        openAccessibility,
+        PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
+      )
+    val openAppPending =
+      PendingIntent.getActivity(
+        appCtx,
+        ACCESSIBILITY_ALERT_NOTIFICATION_ID + 1,
+        Intent(appCtx, MainActivity::class.java).apply {
+          flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP
+        },
+        PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
+      )
+
+    val notification =
+      NotificationCompat.Builder(appCtx, HEALTH_CHANNEL_ID)
+        .setSmallIcon(android.R.drawable.stat_sys_warning)
+        .setColor(AMBER_ACCENT_ARGB)
+        .setContentTitle(title)
+        .setContentText(shortText)
+        .setStyle(NotificationCompat.BigTextStyle().bigText(shortText).setBigContentTitle(title))
+        .setPriority(NotificationCompat.PRIORITY_HIGH)
+        .setCategory(NotificationCompat.CATEGORY_STATUS)
+        .setAutoCancel(true)
+        .setContentIntent(openAppPending)
+        .addAction(android.R.drawable.ic_menu_preferences, "Accessibility খুলুন", openAccPending)
+        .build()
+
+    manager.notify(ACCESSIBILITY_ALERT_NOTIFICATION_ID, notification)
+  }
+
+  fun notifySilentRecordingDetected(
+    context: Context,
+    phoneNumber: String,
+    durationSeconds: Long,
+    accessibilityBound: Boolean,
+    accessibilityInSettings: Boolean,
+    silencedSummary: String,
+  ) {
+    val appCtx = context.applicationContext
+    if (!hasNotificationPermission(appCtx)) return
+    ensureHealthChannel(appCtx)
+    val manager = appCtx.getSystemService(NotificationManager::class.java) ?: return
+
+    val callerLabel = phoneNumber.trim().ifBlank { "সর্বশেষ কল" }
+    val title = "কল অডিও নীরব ছিল (${formatDuration(durationSeconds)})"
+    val detail =
+      when {
+        !accessibilityBound && accessibilityInSettings ->
+          "$callerLabel: OS ব্যাকগ্রাউন্ডে Accessibility বন্ধ করেছিল। সেটিংসে Off→On করুন ও Auto-Launch দিন।"
+        !accessibilityBound ->
+          "$callerLabel: Accessibility চালু নেই। স্পষ্ট রেকর্ডের জন্য এটি চালু করুন বা নিজস্ব রেকর্ডার + ফোল্ডার সিঙ্ক ব্যবহার করুন।"
+        silencedSummary.isNotBlank() ->
+          "$callerLabel: ফোনের সিস্টেম মাইক মিউট করেছে ($silencedSummary)। নিজস্ব কল রেকর্ডার + ফোল্ডার সিঙ্ক ব্যবহার করুন।"
+        else ->
+          "$callerLabel: অডিও সিগন্যাল খুব কম ছিল। কল চলাকালে স্পিকার ব্যবহার করুন বা মাইক টেস্ট চালান।"
+      }
+
+    val openAppPending =
+      PendingIntent.getActivity(
+        appCtx,
+        SILENT_CALL_ALERT_NOTIFICATION_ID,
+        Intent(appCtx, MainActivity::class.java).apply {
+          flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP
+          putExtra(EXTRA_OPEN_TAB, TAB_RECORDINGS)
+        },
+        PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
+      )
+
+    val notification =
+      NotificationCompat.Builder(appCtx, HEALTH_CHANNEL_ID)
+        .setSmallIcon(android.R.drawable.stat_sys_warning)
+        .setColor(AMBER_ACCENT_ARGB)
+        .setContentTitle(title)
+        .setContentText(detail)
+        .setStyle(NotificationCompat.BigTextStyle().bigText(detail).setBigContentTitle(title))
+        .setPriority(NotificationCompat.PRIORITY_HIGH)
+        .setCategory(NotificationCompat.CATEGORY_STATUS)
+        .setAutoCancel(true)
+        .setContentIntent(openAppPending)
+        .build()
+
+    manager.notify(SILENT_CALL_ALERT_NOTIFICATION_ID, notification)
   }
 
   fun notifyRecordingReachedWebsite(

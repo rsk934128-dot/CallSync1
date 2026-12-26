@@ -1,5 +1,6 @@
 package com.example.ui.components
 
+import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.foundation.border
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
@@ -14,7 +15,11 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.CloudDone
 import androidx.compose.material.icons.rounded.CloudOff
 import androidx.compose.material.icons.rounded.CreateNewFolder
+import androidx.compose.material.icons.rounded.ExpandLess
+import androidx.compose.material.icons.rounded.ExpandMore
 import androidx.compose.material.icons.rounded.FolderOff
+import androidx.compose.material.icons.rounded.HelpOutline
+import androidx.compose.material.icons.rounded.RocketLaunch
 import androidx.compose.material.icons.rounded.Sync
 import androidx.compose.material.icons.rounded.VisibilityOff
 import androidx.compose.material3.Button
@@ -33,13 +38,21 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.minimumInteractiveComponentSize
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import com.example.recording.OemPermissionHelper
 import com.example.ui.DeviceFolderUiState
+import com.example.ui.theme.AmberContainer
+import com.example.ui.theme.AmberWarning
 import com.example.ui.theme.CyanContainer
 import com.example.ui.theme.CyanSecondary
 import com.example.ui.theme.EmeraldBright
@@ -60,7 +73,9 @@ fun DeviceCallFolderCard(
   onToggleMoveAndHideOriginal: (Boolean) -> Unit,
   onTogglePreferSystemRecorder: (Boolean) -> Unit,
   onDisconnectFolder: () -> Unit,
+  onOpenAutoLaunchSettings: () -> Unit = {},
 ) {
+  var showBrandGuide by remember(state.isConnected) { mutableStateOf(!state.isConnected) }
   Card(
     modifier =
       Modifier.fillMaxWidth()
@@ -311,6 +326,207 @@ fun DeviceCallFolderCard(
           Text("ফোল্ডার সংযোগ বিচ্ছিন্ন করুন")
         }
       }
+
+      // Brand-specific Built-in Call Recorder Folder Guide (Tecno, Xiaomi, Samsung, OPPO, Vivo)
+      Surface(
+        color = SlateElevated.copy(alpha = 0.7f),
+        shape = MaterialTheme.shapes.medium,
+        modifier =
+          Modifier.fillMaxWidth()
+            .border(1.dp, SlateBorder, MaterialTheme.shapes.medium),
+      ) {
+        Column(modifier = Modifier.padding(10.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+          TextButton(
+            onClick = { showBrandGuide = !showBrandGuide },
+            modifier =
+              Modifier.fillMaxWidth()
+                .minimumInteractiveComponentSize()
+                .testTag("toggle_brand_folder_guide_button"),
+          ) {
+            Icon(
+              imageVector = Icons.Rounded.HelpOutline,
+              contentDescription = null,
+              tint = CyanSecondary,
+              modifier = Modifier.size(18.dp),
+            )
+            Spacer(modifier = Modifier.width(6.dp))
+            Text(
+              text = "ব্র্যান্ড অনুযায়ী ফোল্ডার গাইড (Tecno, Xiaomi, Samsung)",
+              style = MaterialTheme.typography.labelLarge,
+              color = CyanSecondary,
+              modifier = Modifier.weight(1f),
+            )
+            Icon(
+              imageVector =
+                if (showBrandGuide) Icons.Rounded.ExpandLess else Icons.Rounded.ExpandMore,
+              contentDescription = null,
+              tint = CyanSecondary,
+            )
+          }
+
+          AnimatedVisibility(visible = showBrandGuide) {
+            BrandFolderGuideSection(onOpenAutoLaunchSettings = onOpenAutoLaunchSettings)
+          }
+        }
+      }
+    }
+  }
+}
+
+private data class BrandFolderGuide(
+  val brandTitle: String,
+  val isCurrentDevice: Boolean,
+  val enableStepsBn: String,
+  val folderPath: String,
+  val tipBn: String,
+)
+
+@Composable
+private fun BrandFolderGuideSection(
+  onOpenAutoLaunchSettings: () -> Unit,
+) {
+  val mfg = android.os.Build.MANUFACTURER.orEmpty().lowercase()
+  val isTecno = OemPermissionHelper.isTranssionDevice()
+  val isXiaomi = OemPermissionHelper.isXiaomiDevice()
+  val isSamsung = mfg.contains("samsung")
+  val isOplus = OemPermissionHelper.isOplusColorOsDevice()
+  val isVivo = mfg.contains("vivo") || mfg.contains("iqoo")
+
+  val guides =
+    remember(mfg) {
+      listOf(
+        BrandFolderGuide(
+          brandTitle = "Tecno / Infinix / itel (HiOS / XOS)",
+          isCurrentDevice = isTecno,
+          enableStepsBn = "Phone অ্যাপ → উপরের সেটিংস → Auto record calls চালু করুন।",
+          folderPath = "Music/Recordings/Call Recordings  অথবা  PhoneRecord",
+          tipBn = "Phone Master থেকে CallSync-এ Auto-Start ও Unrestrict ব্যাটারি দিন।",
+        ),
+        BrandFolderGuide(
+          brandTitle = "Xiaomi / Redmi / POCO (HyperOS / MIUI)",
+          isCurrentDevice = isXiaomi,
+          enableStepsBn = "Dialer → সেটিংস → Call recording → Record calls automatically চালু করুন।",
+          folderPath = "MIUI/sound_recorder/call_rec",
+          tipBn = "Google Dialer হলে রেকর্ডিং ফাইল প্রাইভেট থাকে — তাই ফোন ডায়ালার বা মাইক/Shizuku ব্যবহার করুন।",
+        ),
+        BrandFolderGuide(
+          brandTitle = "Samsung (One UI)",
+          isCurrentDevice = isSamsung,
+          enableStepsBn = "Phone অ্যাপ → ⋮ → Settings → Record calls → Auto record calls চালু করুন।",
+          folderPath = "Recordings/Call  অথবা  Call",
+          tipBn = "রেকর্ড ফোল্ডারটি একবার সিলেক্ট করলেই নতুন সব কল স্বয়ংক্রিয়ভাবে সিঙ্ক হবে।",
+        ),
+        BrandFolderGuide(
+          brandTitle = "OPPO / Realme / OnePlus (ColorOS)",
+          isCurrentDevice = isOplus,
+          enableStepsBn = "ODialer / Phone অ্যাপ → Settings → Call Recording → Record all calls।",
+          folderPath = "Music/Recordings/Call Recordings",
+          tipBn = "Auto-Launch চালু রাখলে ব্যাকগ্রাউন্ডে নতুন কল সাথে সাথেই ভল্টে যাবে।",
+        ),
+        BrandFolderGuide(
+          brandTitle = "Vivo / iQOO (FuntouchOS)",
+          isCurrentDevice = isVivo,
+          enableStepsBn = "Phone অ্যাপ → Settings → Call Recording → Record all calls automatically।",
+          folderPath = "Record/Call",
+          tipBn = "ফোল্ডারে .nomedia চালু রাখলে মিউজিক প্লেয়ারে রেকর্ড দেখাবে না।",
+        ),
+      ).sortedByDescending { it.isCurrentDevice }
+    }
+
+  Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+    guides.forEach { guide ->
+      Surface(
+        color =
+          if (guide.isCurrentDevice) EmeraldContainer.copy(alpha = 0.28f)
+          else MidnightNavy.copy(alpha = 0.72f),
+        shape = RoundedCornerShape(10.dp),
+        modifier =
+          Modifier.fillMaxWidth()
+            .border(
+              width = 1.dp,
+              color = if (guide.isCurrentDevice) EmeraldBright.copy(alpha = 0.55f) else SlateBorder,
+              shape = RoundedCornerShape(10.dp),
+            ),
+      ) {
+        Column(
+          modifier = Modifier.padding(10.dp),
+          verticalArrangement = Arrangement.spacedBy(4.dp),
+        ) {
+          Row(
+            modifier = Modifier.fillMaxWidth(),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.SpaceBetween,
+          ) {
+            Text(
+              text = guide.brandTitle,
+              style = MaterialTheme.typography.labelLarge,
+              fontWeight = FontWeight.Bold,
+              color = if (guide.isCurrentDevice) EmeraldBright else MaterialTheme.colorScheme.onSurface,
+              modifier = Modifier.weight(1f),
+            )
+            if (guide.isCurrentDevice) {
+              Surface(color = EmeraldContainer, shape = RoundedCornerShape(50)) {
+                Text(
+                  text = "আপনার ফোন",
+                  style = MaterialTheme.typography.labelSmall,
+                  color = EmeraldBright,
+                  fontWeight = FontWeight.SemiBold,
+                  modifier = Modifier.padding(horizontal = 8.dp, vertical = 2.dp),
+                )
+              }
+            }
+          }
+          Text(
+            text = guide.enableStepsBn,
+            style = MaterialTheme.typography.bodySmall,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+          )
+          Surface(color = SlateCard, shape = RoundedCornerShape(6.dp)) {
+            Text(
+              text = "ফোল্ডার: ${guide.folderPath}",
+              style = MaterialTheme.typography.labelSmall.copy(fontFamily = FontFamily.Monospace),
+              color = CyanSecondary,
+              modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp),
+            )
+          }
+          Text(
+            text = guide.tipBn,
+            style = MaterialTheme.typography.labelSmall,
+            color = AmberWarning,
+          )
+        }
+      }
+    }
+
+    OutlinedButton(
+      onClick = onOpenAutoLaunchSettings,
+      modifier =
+        Modifier.fillMaxWidth()
+          .minimumInteractiveComponentSize()
+          .testTag("brand_guide_open_autolaunch_button"),
+      shape = RoundedCornerShape(10.dp),
+    ) {
+      Icon(
+        imageVector = Icons.Rounded.RocketLaunch,
+        contentDescription = null,
+        tint = AmberWarning,
+        modifier = Modifier.size(16.dp),
+      )
+      Spacer(modifier = Modifier.width(6.dp))
+      Text(
+        text = "ফোনের Auto-Launch / Phone Master খুলুন",
+        color = AmberWarning,
+        fontWeight = FontWeight.SemiBold,
+      )
+    }
+
+    Surface(color = AmberContainer.copy(alpha = 0.35f), shape = RoundedCornerShape(8.dp)) {
+      Text(
+        text = "নোট: নিজস্ব কল রেকর্ডার + ফোল্ডার সিঙ্ক ব্যবহার করলে Developer Options, Shizuku বা Accessibility ছাড়াই স্পষ্ট দুই পাশের কল রেকর্ড ও সিঙ্ক হয়।",
+        style = MaterialTheme.typography.labelSmall,
+        color = MaterialTheme.colorScheme.onSurface,
+        modifier = Modifier.padding(8.dp),
+      )
     }
   }
 }

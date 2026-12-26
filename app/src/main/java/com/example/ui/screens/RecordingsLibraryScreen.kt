@@ -87,15 +87,19 @@ import com.example.R
 import com.example.model.CallRecording
 import com.example.model.RegisteredDevice
 import com.example.model.UploadStatus
+import com.example.recording.FlushProgress
 import com.example.recording.HiddenVaultStorage
 import com.example.recording.PlaybackState
 import com.example.recording.StorageCleanupSummary
 import com.example.ui.UiState
 import com.example.ui.components.BatchTagDialog
+import com.example.ui.components.CloudStorageUsageCard
 import com.example.ui.components.EditRecordingDialog
+import com.example.ui.components.NowPlayingQueueBar
 import com.example.ui.components.RecordingItemCard
 import com.example.ui.components.SavedVaultFiltersBar
 import com.example.ui.components.StorageCleanupControlCard
+import com.example.ui.components.SyncQueueControlBar
 import com.example.ui.components.VaultRangeFilterBar
 import com.example.ui.components.VaultRangeFilterState
 import com.example.ui.components.matchesVaultRangeFilter
@@ -136,7 +140,15 @@ fun RecordingsLibraryScreen(
   storageSummary: StorageCleanupSummary = StorageCleanupSummary(),
   autoDeleteAfter30Days: Boolean = true,
   isCleaningStorage: Boolean = false,
+  cloudStorageQuotaMb: Int = 500,
+  onCycleCloudStorageQuotaMb: () -> Unit = {},
   sharingRecordingId: String? = null,
+  queuedUploadCount: Int = 0,
+  flushProgress: FlushProgress? = null,
+  lastSyncError: String? = null,
+  isOnline: Boolean = true,
+  isExportingCsv: Boolean = false,
+  downloadAllProgress: Pair<Int, Int>? = null,
   devices: List<RegisteredDevice> = emptyList(),
   currentDeviceId: String = "",
   requestedDeviceFilter: String? = null,
@@ -153,13 +165,28 @@ fun RecordingsLibraryScreen(
   onRunStorageCleanup: (List<CallRecording>) -> Unit = {},
   onShareRecording: (CallRecording) -> Unit = {},
   onTogglePlay: (CallRecording) -> Unit,
+  onPlayWithQueue: (CallRecording, List<CallRecording>) -> Unit = { rec, _ -> onTogglePlay(rec) },
+  onSkipPrevious: () -> Unit = {},
+  onSkipNext: () -> Unit = {},
+  onToggleAutoPlayNext: () -> Unit = {},
+  onCycleRepeatMode: () -> Unit = {},
+  onStopPlayback: () -> Unit = {},
   onSeekAudio: (Int) -> Unit,
   onSkipAudio: (Int) -> Unit = {},
   onCyclePlaybackSpeed: () -> Unit = {},
   onToggleSpeechBoost: () -> Unit = {},
   onUploadOne: (CallRecording) -> Unit,
   onUploadAllPending: (List<CallRecording>) -> Unit,
-  onEditDetails: (recordingId: String, contactName: String, notes: String, tags: List<String>) -> Unit,
+  onRetryAllPending: (List<CallRecording>) -> Unit = onUploadAllPending,
+  onExportCsvReport: (recordings: List<CallRecording>, resolver: (CallRecording) -> String) -> Unit = { _, _ -> },
+  onDownloadAllRecent: (List<CallRecording>) -> Unit = {},
+  onEditDetails: (
+    recordingId: String,
+    phoneNumber: String,
+    contactName: String,
+    notes: String,
+    tags: List<String>,
+  ) -> Unit,
   onDeleteRecording: (CallRecording) -> Unit,
   onBatchAddTags: (recordings: List<CallRecording>, tags: List<String>) -> Unit = { _, _ -> },
   onBatchDelete: (recordings: List<CallRecording>) -> Unit = {},
@@ -386,6 +413,12 @@ fun RecordingsLibraryScreen(
             UploadStatus.safeValueOf(it.uploadStatus) == UploadStatus.UPLOADED
           }
         }
+      val uploadedCloudBytes =
+        remember(allRecordings) {
+          allRecordings
+            .filter { UploadStatus.safeValueOf(it.uploadStatus) == UploadStatus.UPLOADED }
+            .sumOf { it.fileSizeBytes.coerceAtLeast(0L) }
+        }
       val totalDurationSeconds =
         remember(allRecordings) {
           allRecordings.sumOf { it.durationSeconds.coerceAtLeast(0L) }
@@ -410,10 +443,38 @@ fun RecordingsLibraryScreen(
           ?.ifBlank { rec.deviceName }
           ?: rec.deviceName
       }
+      val cloudDownloadableCount =
+        remember(allRecordings, downloadAllProgress) {
+          allRecordings
+            .asSequence()
+            .filter { it.id.isNotBlank() && (it.audioUrl.isNotBlank() || it.audioChunkCount > 0L) }
+            .take(20)
+            .count { rec ->
+              HiddenVaultStorage.resolvePlayableFile(
+                context = context,
+                localFilePath = rec.localFilePath,
+                recordingId = rec.id,
+                fileName = rec.fileName,
+              ) == null
+            }
+        }
 
+      val activePlaybackRecording =
+        remember(allRecordings, playbackState.activeRecordingId, playbackState.loadingRecordingId) {
+          val targetId = playbackState.activeRecordingId ?: playbackState.loadingRecordingId
+          if (targetId.isNullOrBlank()) null else allRecordings.firstOrNull { it.id == targetId }
+        }
+
+      Box(modifier = Modifier.fillMaxSize()) {
       LazyColumn(
         modifier = Modifier.fillMaxSize().testTag("recordings_list_lazy_column"),
-        contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 12.dp, bottom = 92.dp),
+        contentPadding =
+          PaddingValues(
+            start = 16.dp,
+            end = 16.dp,
+            top = 12.dp,
+            bottom = if (activePlaybackRecording != null) 204.dp else 92.dp,
+          ),
         verticalArrangement = Arrangement.spacedBy(12.dp),
       ) {
         // Compact Summary Header Strip + Quick Storage Cleanup Toggle
@@ -422,6 +483,7 @@ fun RecordingsLibraryScreen(
             totalCount = allRecordings.size,
             totalDurationSec = totalDurationSeconds,
             syncedCount = syncedCount,
+            uploadedCloudBytes = uploadedCloudBytes,
             vaultFileCount = storageSummary.localFileCount.takeIf { it > 0 } ?: vaultSummary.fileCount,
             vaultTotalBytes = storageSummary.totalLocalBytes.takeIf { it > 0L } ?: vaultSummary.totalBytes,
             eligibleCleanupCount = storageSummary.eligibleCount,
@@ -430,21 +492,54 @@ fun RecordingsLibraryScreen(
           )
         }
 
-        // Collapsible Storage & 30-Day Auto-Delete Panel
+        // Collapsible Cloud Storage Meter + 30-Day Local Cleanup Panel
         item(key = "storage_cleanup_panel") {
           AnimatedVisibility(
             visible = showStoragePanel,
             enter = fadeIn() + expandVertically(),
             exit = fadeOut() + shrinkVertically(),
           ) {
-            StorageCleanupControlCard(
-              summary = storageSummary,
-              autoDeleteEnabled = autoDeleteAfter30Days,
-              isCleaning = isCleaningStorage,
-              onToggleAutoDelete = onToggleAutoDeleteAfter30Days,
-              onRunCleanupNow = { onRunStorageCleanup(allRecordings) },
-            )
+            Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+              CloudStorageUsageCard(
+                recordings = allRecordings,
+                devices = devices,
+                currentDeviceId = currentDeviceId,
+                quotaMb = cloudStorageQuotaMb,
+                onCycleQuotaMb = onCycleCloudStorageQuotaMb,
+                onDeviceClick = { devId ->
+                  selectedDeviceFilter = devId
+                  showAdvancedDrawer = true
+                },
+              )
+              StorageCleanupControlCard(
+                summary = storageSummary,
+                autoDeleteEnabled = autoDeleteAfter30Days,
+                isCleaning = isCleaningStorage,
+                onToggleAutoDelete = onToggleAutoDeleteAfter30Days,
+                onRunCleanupNow = { onRunStorageCleanup(allRecordings) },
+              )
+            }
           }
+        }
+
+        // Multi-device Sync Queue Controls + One-Tap CSV Export & Download All
+        item(key = "sync_queue_control_bar") {
+          SyncQueueControlBar(
+            pendingCount = pendingCount,
+            queuedCount = queuedUploadCount,
+            flushProgress = flushProgress,
+            lastSyncError = lastSyncError,
+            isOnline = isOnline,
+            isExportingCsv = isExportingCsv,
+            downloadAllProgress = downloadAllProgress,
+            cloudDownloadableCount = cloudDownloadableCount,
+            totalRecordingsCount = allRecordings.size,
+            onRetryAllPending = { onRetryAllPending(allRecordings) },
+            onExportCsvReport = {
+              onExportCsvReport(filtered.ifEmpty { allRecordings }, resolveDeviceLabel)
+            },
+            onDownloadAllRecent = { onDownloadAllRecent(allRecordings) },
+          )
         }
 
         // Search Bar + Advanced Filter & Export Drawer Toggle
@@ -1147,7 +1242,7 @@ fun RecordingsLibraryScreen(
                     else selectedIds + recording.id
                 },
                 onToggleStar = { onToggleStar(recording.id) },
-                onTogglePlay = { onTogglePlay(recording) },
+                onTogglePlay = { onPlayWithQueue(recording, filtered) },
                 onSeek = onSeekAudio,
                 onSkipBackward = { onSkipAudio(-10_000) },
                 onSkipForward = { onSkipAudio(10_000) },
@@ -1165,6 +1260,29 @@ fun RecordingsLibraryScreen(
             }
           }
         }
+      }
+
+      AnimatedVisibility(
+        visible = activePlaybackRecording != null,
+        enter = fadeIn() + expandVertically(expandFrom = Alignment.Bottom),
+        exit = fadeOut() + shrinkVertically(shrinkTowards = Alignment.Bottom),
+        modifier =
+          Modifier.align(Alignment.BottomCenter)
+            .padding(start = 12.dp, end = 12.dp, bottom = 10.dp),
+      ) {
+        activePlaybackRecording?.let { currentRec ->
+          NowPlayingQueueBar(
+            activeRecording = currentRec,
+            playbackState = playbackState,
+            onTogglePlayPause = { onPlayWithQueue(currentRec, filtered) },
+            onSkipPrevious = onSkipPrevious,
+            onSkipNext = onSkipNext,
+            onToggleAutoPlayNext = onToggleAutoPlayNext,
+            onCycleRepeatMode = onCycleRepeatMode,
+            onClose = onStopPlayback,
+          )
+        }
+      }
       }
     }
   }
@@ -1227,8 +1345,8 @@ fun RecordingsLibraryScreen(
       recording = target,
       suggestedTags = dialogSuggestedTags,
       onDismiss = { editingTarget = null },
-      onSave = { name, notes, tags ->
-        onEditDetails(target.id, name, notes, tags)
+      onSave = { phoneNumber, name, notes, tags ->
+        onEditDetails(target.id, phoneNumber, name, notes, tags)
         editingTarget = null
       },
     )
@@ -1266,6 +1384,7 @@ private fun RecordingsSummaryHeader(
   totalCount: Int,
   totalDurationSec: Long,
   syncedCount: Int,
+  uploadedCloudBytes: Long,
   vaultFileCount: Int,
   vaultTotalBytes: Long,
   eligibleCleanupCount: Int,
@@ -1353,8 +1472,8 @@ private fun RecordingsSummaryHeader(
           )
           Text(
             text =
-              "ভল্ট: $vaultFileCount ফাইল (${formatFileSize(vaultTotalBytes)}) · স্টোরেজ",
-            style = MaterialTheme.typography.labelSmall,
+              "ক্লাউড: ${formatFileSize(uploadedCloudBytes)} · ভল্ট: ${formatFileSize(vaultTotalBytes)}",
+            style = MaterialTheme.typography.labelSmall.copy(fontFamily = MonoFontFamily),
             color = EmeraldBright,
             maxLines = 1,
             overflow = TextOverflow.Ellipsis,

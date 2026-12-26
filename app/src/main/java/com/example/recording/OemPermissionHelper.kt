@@ -106,6 +106,19 @@ object OemPermissionHelper {
           "com.vivo.permissionmanager",
           "com.vivo.permissionmanager.activity.BgStartUpManagerActivity",
         ),
+        // Tecno / Infinix / itel (Transsion HiOS / XOS Phone Master)
+        ComponentName(
+          "com.transsion.phonemaster",
+          "com.cyin.himgr.autostart.AutoStartActivity",
+        ),
+        ComponentName(
+          "com.transsion.phonemaster",
+          "com.transsion.phonemaster.autostart.AutoStartActivity",
+        ),
+        ComponentName(
+          "com.transsion.phonemaster",
+          "com.transsion.phonemaster.MainActivity",
+        ),
         // Huawei / Honor
         ComponentName(
           "com.huawei.systemmanager",
@@ -145,9 +158,20 @@ object OemPermissionHelper {
     return mfg.contains("xiaomi") || mfg.contains("redmi") || mfg.contains("poco")
   }
 
+  fun isTranssionDevice(): Boolean {
+    val mfg = Build.MANUFACTURER.orEmpty().lowercase()
+    return mfg.contains("tecno") ||
+      mfg.contains("infinix") ||
+      mfg.contains("itel") ||
+      mfg.contains("transsion")
+  }
+
   fun isColorOsOrOemRestrictedDevice(): Boolean {
     val mfg = Build.MANUFACTURER.orEmpty().lowercase()
-    return isOplusColorOsDevice() || isXiaomiDevice() || mfg.contains("vivo")
+    return isOplusColorOsDevice() ||
+      isXiaomiDevice() ||
+      isTranssionDevice() ||
+      mfg.contains("vivo")
   }
 
   fun deviceManufacturerLabel(): String =

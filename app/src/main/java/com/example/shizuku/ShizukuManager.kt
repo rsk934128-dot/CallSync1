@@ -24,6 +24,19 @@ import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 import rikka.shizuku.Shizuku
 
+enum class CommandLogStatus {
+  SUCCESS,
+  FAILED,
+  SKIPPED,
+}
+
+data class CommandExecutionLog(
+  val label: String,
+  val command: String,
+  val status: CommandLogStatus,
+  val output: String = "",
+)
+
 data class ShizukuUiState(
   val isAppInstalled: Boolean = false,
   val isBinderAlive: Boolean = false,
@@ -33,12 +46,20 @@ data class ShizukuUiState(
   val statusMessage: String? = null,
   val lastDiagnosticMessage: String? = null,
   val showDeveloperOptionsShortcut: Boolean = false,
+  val commandLogs: List<CommandExecutionLog> = emptyList(),
+  val lastRunTimestampMs: Long? = null,
 ) {
   val isRootMode: Boolean
     get() = shizukuUid == 0
 
   val isReadyToProvision: Boolean
     get() = isBinderAlive && hasPermission
+
+  val passedCommandCount: Int
+    get() = commandLogs.count { it.status == CommandLogStatus.SUCCESS }
+
+  val failedCommandCount: Int
+    get() = commandLogs.count { it.status == CommandLogStatus.FAILED }
 }
 
 object ShizukuManager {
@@ -202,9 +223,29 @@ object ShizukuManager {
         statusMessage = null,
         lastDiagnosticMessage = null,
         showDeveloperOptionsShortcut = false,
+        commandLogs = emptyList(),
       )
 
     return withContext(Dispatchers.IO) {
+      val logs = mutableListOf<CommandExecutionLog>()
+      fun recordLog(label: String, command: String, rawResult: String) {
+        val status =
+          if (rawResult.startsWith("OK:")) CommandLogStatus.SUCCESS else CommandLogStatus.FAILED
+        val cleanOutput =
+          rawResult
+            .removePrefix("OK:")
+            .replaceFirst(Regex("^ERR\\(-?\\d+\\):"), "")
+            .trim()
+        logs.add(
+          CommandExecutionLog(
+            label = label,
+            command = command,
+            status = status,
+            output = cleanOutput,
+          )
+        )
+        _state.value = _state.value.copy(commandLogs = logs.toList())
+      }
       val serviceArgs =
         Shizuku.UserServiceArgs(
           ComponentName(ctx, CallSyncShizukuServiceImpl::class.java),
@@ -239,39 +280,56 @@ object ShizukuManager {
             "0"
           }
 
-        // 1. Unlock Android 13-15 Restricted Settings & Enhanced Confirmation Mode
+        // 1. Unlock Android 13-16 Restricted Settings & Enhanced Confirmation Mode
         val restrictedCmds =
           listOf(
-            "cmd appops set --user $targetUserId $pkg ACCESS_RESTRICTED_SETTINGS allow",
-            "appops set $pkg ACCESS_RESTRICTED_SETTINGS allow",
-            "cmd appops set --uid $myUid ACCESS_RESTRICTED_SETTINGS allow",
-            "cmd enhanced_confirmation clear-restriction $pkg",
+            "Restricted Settings (user $targetUserId)" to
+              "cmd appops set --user $targetUserId $pkg ACCESS_RESTRICTED_SETTINGS allow",
+            "Restricted Settings (appops)" to
+              "appops set $pkg ACCESS_RESTRICTED_SETTINGS allow",
+            "Restricted Settings (uid $myUid)" to
+              "cmd appops set --uid $myUid ACCESS_RESTRICTED_SETTINGS allow",
+            "ECM Restriction Clear" to
+              "cmd enhanced_confirmation clear-restriction $pkg",
           )
-        val restrictedResults = restrictedCmds.map { cmd -> remote.runShellCommand(cmd) }
+        val restrictedResults =
+          restrictedCmds.map { (label, cmd) ->
+            val res = remote.runShellCommand(cmd)
+            recordLog(label, cmd, res)
+            res
+          }
         val appOpsModeRes = remote.runShellCommand("cmd appops get $pkg ACCESS_RESTRICTED_SETTINGS")
 
         // 2. Grant core runtime permissions for the active user
         val perms =
           buildList {
-            add("android.permission.RECORD_AUDIO")
-            add("android.permission.READ_PHONE_STATE")
-            add("android.permission.READ_CALL_LOG")
-            add("android.permission.READ_CONTACTS")
+            add("মাইক্রোফোন পারমিশন" to "android.permission.RECORD_AUDIO")
+            add("কল স্টেট পারমিশন" to "android.permission.READ_PHONE_STATE")
+            add("কল লগ পারমিশন" to "android.permission.READ_CALL_LOG")
+            add("কন্টাক্ট পারমিশন" to "android.permission.READ_CONTACTS")
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-              add("android.permission.POST_NOTIFICATIONS")
+              add("নোটিফিকেশন পারমিশন" to "android.permission.POST_NOTIFICATIONS")
             }
           }
-        perms.forEach { perm ->
-          val res = remote.runShellCommand("pm grant --user $targetUserId $pkg $perm")
+        perms.forEach { (label, perm) ->
+          val primaryCmd = "pm grant --user $targetUserId $pkg $perm"
+          var res = remote.runShellCommand(primaryCmd)
           if (!res.startsWith("OK:")) {
-            remote.runShellCommand("pm grant $pkg $perm")
+            val fallbackCmd = "pm grant $pkg $perm"
+            res = remote.runShellCommand(fallbackCmd)
+            recordLog(label, fallbackCmd, res)
+          } else {
+            recordLog(label, primaryCmd, res)
           }
         }
 
         // 3. Background battery & power exemptions
-        remote.runShellCommand("cmd deviceidle whitelist +$pkg")
-        remote.runShellCommand("appops set --user $targetUserId $pkg RUN_IN_BACKGROUND allow")
-        remote.runShellCommand("appops set --user $targetUserId $pkg RUN_ANY_IN_BACKGROUND allow")
+        val whitelistCmd = "cmd deviceidle whitelist +$pkg"
+        recordLog("ব্যাটারি হোয়াইটলিস্ট", whitelistCmd, remote.runShellCommand(whitelistCmd))
+        val runBgCmd = "appops set --user $targetUserId $pkg RUN_IN_BACKGROUND allow"
+        recordLog("ব্যাকগ্রাউন্ড রান অনুমতি", runBgCmd, remote.runShellCommand(runBgCmd))
+        val runAnyBgCmd = "appops set --user $targetUserId $pkg RUN_ANY_IN_BACKGROUND allow"
+        recordLog("ফ্রি ব্যাকগ্রাউন্ড রান অনুমতি", runAnyBgCmd, remote.runShellCommand(runAnyBgCmd))
 
         // 4. Enable CallSync Accessibility Service safely (never mix ERR(...) output into the list)
         var getAccRes =
@@ -297,25 +355,37 @@ object ShizukuManager {
         val mergedList = othersOnly + accessibilityComp
         val escapedJoined = mergedList.joinToString(":").replace("'", "'\\''")
 
-        var putAccRes =
-          remote.runShellCommand(
-            "settings put --user $targetUserId secure enabled_accessibility_services '$escapedJoined'",
-          )
+        var putAccCmd =
+          "settings put --user $targetUserId secure enabled_accessibility_services '$escapedJoined'"
+        var putAccRes = remote.runShellCommand(putAccCmd)
         if (!putAccRes.startsWith("OK:")) {
-          putAccRes =
-            remote.runShellCommand(
-              "settings put secure enabled_accessibility_services '$escapedJoined'",
-            )
+          putAccCmd = "settings put secure enabled_accessibility_services '$escapedJoined'"
+          putAccRes = remote.runShellCommand(putAccCmd)
         }
-        val putEnabledRes =
-          remote.runShellCommand("settings put --user $targetUserId secure accessibility_enabled 1")
+        recordLog("Accessibility সার্ভিস যুক্ত", putAccCmd, putAccRes)
+
+        var putEnabledCmd = "settings put --user $targetUserId secure accessibility_enabled 1"
+        var putEnabledRes = remote.runShellCommand(putEnabledCmd)
         if (!putEnabledRes.startsWith("OK:")) {
-          remote.runShellCommand("settings put secure accessibility_enabled 1")
+          putEnabledCmd = "settings put secure accessibility_enabled 1"
+          putEnabledRes = remote.runShellCommand(putEnabledCmd)
         }
+        recordLog("Accessibility সুইচ চালু", putEnabledCmd, putEnabledRes)
 
         // 5. If running in Root mode (uid=0), unlock CAPTURE_AUDIO_OUTPUT AppOp when supported
         if (snapshot.isRootMode) {
-          remote.runShellCommand("appops set $pkg CAPTURE_AUDIO_OUTPUT allow")
+          val captureCmd = "appops set $pkg CAPTURE_AUDIO_OUTPUT allow"
+          recordLog("Root লাইন অডিও (CAPTURE_AUDIO_OUTPUT)", captureCmd, remote.runShellCommand(captureCmd))
+        } else {
+          logs.add(
+            CommandExecutionLog(
+              label = "CAPTURE_AUDIO_OUTPUT (শুধু Root-এ চলে)",
+              command = "appops set $pkg CAPTURE_AUDIO_OUTPUT allow",
+              status = CommandLogStatus.SKIPPED,
+              output = "Root নেই (uid=${snapshot.shizukuUid}) — Android 12–16 এ সাধারণ ADB দিয়ে এটি সম্ভব নয়",
+            )
+          )
+          _state.value = _state.value.copy(commandLogs = logs.toList())
         }
 
         // Wait briefly so AccessibilityManagerService binds or rejects restricted services
@@ -359,6 +429,8 @@ object ShizukuManager {
               when {
                 OemPermissionHelper.isOplusColorOsDevice() -> "'Disable permission monitoring'"
                 OemPermissionHelper.isXiaomiDevice() -> "'USB debugging (Security settings)'"
+                OemPermissionHelper.isTranssionDevice() ->
+                  "'Disable permission monitoring' / USB Security"
                 else -> "Developer Security Permission টগল"
               }
             msg =
@@ -368,7 +440,7 @@ object ShizukuManager {
           }
           else -> {
             val reasonTag =
-              if (restrictedDenied) "Android 13–15 Restricted Settings (ECM) ব্লক"
+              if (restrictedDenied) "Android 13–16 Restricted Settings (ECM) ব্লক"
               else "সিস্টেম Accessibility অনুমতি দেয়নি"
             msg = "মাইক্রোফোন ও কল পারমিশন চালু হয়েছে — Accessibility ম্যানুয়ালি অন করতে হবে"
             diagnostic =
@@ -380,6 +452,8 @@ object ShizukuManager {
           _state.value.copy(
             lastDiagnosticMessage = diagnostic,
             showDeveloperOptionsShortcut = needDevOptions,
+            commandLogs = logs.toList(),
+            lastRunTimestampMs = System.currentTimeMillis(),
           )
         Result.success(msg)
       } catch (e: Exception) {
@@ -388,6 +462,7 @@ object ShizukuManager {
           _state.value.copy(
             lastDiagnosticMessage = "Shizuku সেটআপ ত্রুটি: ${e.message.orEmpty()}",
             showDeveloperOptionsShortcut = false,
+            lastRunTimestampMs = System.currentTimeMillis(),
           )
         Result.failure(e)
       } finally {
@@ -402,8 +477,34 @@ object ShizukuManager {
     }
   }
 
+  fun buildAdbShellScript(context: Context): String {
+    val pkg = context.packageName
+    val accComp = "$pkg/${CallSyncCallAccessibilityService::class.java.name}"
+    return buildString {
+      appendLine("adb shell cmd appops set --user 0 $pkg ACCESS_RESTRICTED_SETTINGS allow")
+      appendLine("adb shell appops set $pkg ACCESS_RESTRICTED_SETTINGS allow")
+      appendLine("adb shell cmd enhanced_confirmation clear-restriction $pkg")
+      appendLine("adb shell pm grant --user 0 $pkg android.permission.RECORD_AUDIO")
+      appendLine("adb shell pm grant --user 0 $pkg android.permission.READ_PHONE_STATE")
+      appendLine("adb shell pm grant --user 0 $pkg android.permission.READ_CALL_LOG")
+      appendLine("adb shell pm grant --user 0 $pkg android.permission.READ_CONTACTS")
+      if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+        appendLine("adb shell pm grant --user 0 $pkg android.permission.POST_NOTIFICATIONS")
+      }
+      appendLine("adb shell cmd deviceidle whitelist +$pkg")
+      appendLine("adb shell appops set --user 0 $pkg RUN_IN_BACKGROUND allow")
+      appendLine("adb shell appops set --user 0 $pkg RUN_ANY_IN_BACKGROUND allow")
+      appendLine("adb shell settings put secure enabled_accessibility_services $accComp")
+      append("adb shell settings put secure accessibility_enabled 1")
+    }
+  }
+
   fun clearMessage() {
     _state.value = _state.value.copy(statusMessage = null)
+  }
+
+  fun clearLogs() {
+    _state.value = _state.value.copy(commandLogs = emptyList(), lastRunTimestampMs = null)
   }
 
   private suspend fun bindUserServiceAsync(

@@ -61,7 +61,7 @@ object StorageCleanupManager {
         queuedProtectedCount += 1
         continue
       }
-      if (rec.id in starredIds) continue
+      if (rec.starred || rec.id in starredIds) continue
 
       val ageTimestampMs = recordingTimestampMs(rec, resolved)
       if (ageTimestampMs <= cutoffMs) {
@@ -84,7 +84,7 @@ object StorageCleanupManager {
     return StorageCleanupSummary(
       localFileCount = vaultFiles.size,
       totalLocalBytes = vaultFiles.sumOf { it.length() },
-      starredCount = recordings.count { it.id in starredIds },
+      starredCount = recordings.count { it.starred || it.id in starredIds },
       eligibleCount = eligibleCount,
       eligibleBytes = eligibleBytes,
       queuedProtectedCount = queuedProtectedCount,
@@ -121,6 +121,7 @@ object StorageCleanupManager {
 
       val isProtected =
         rec.id == activeRecordingId ||
+          rec.starred ||
           rec.id in starredIds ||
           PendingCloudUploadManager.isRecordingQueued(rec.id)
       if (isProtected) {
@@ -202,7 +203,7 @@ object StorageCleanupManager {
         (item.displayFileName.isNotBlank() && fileName == item.displayFileName)
     } ||
       recordings.any { rec ->
-        (rec.id in starredIds || PendingCloudUploadManager.isRecordingQueued(rec.id)) &&
+        (rec.starred || rec.id in starredIds || PendingCloudUploadManager.isRecordingQueued(rec.id)) &&
           (rec.localFilePath == file.absolutePath ||
             rec.localFilePath == canonical ||
             (rec.id.isNotBlank() && fileName.contains(rec.id)) ||

@@ -19,6 +19,17 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 
+enum class RepeatMode(val labelBn: String) {
+  OFF("রিপিট বন্ধ"),
+  ONE("১টি রিপিট"),
+  ALL("সব রিপিট");
+
+  companion object {
+    fun safeValueOf(raw: String?): RepeatMode =
+      entries.firstOrNull { it.name == raw } ?: OFF
+  }
+}
+
 data class PlaybackState(
   val activeRecordingId: String? = null,
   val loadingRecordingId: String? = null,
@@ -27,6 +38,8 @@ data class PlaybackState(
   val durationMs: Int = 0,
   val speechBoostEnabled: Boolean = true,
   val playbackSpeed: Float = 1.0f,
+  val autoPlayNext: Boolean = true,
+  val repeatMode: RepeatMode = RepeatMode.OFF,
   val error: String? = null,
 )
 
@@ -38,6 +51,10 @@ class AudioPlaybackManager(private val scope: CoroutineScope) {
   private var progressJob: Job? = null
   private var boostEnabled: Boolean = true
   private var currentSpeed: Float = 1.0f
+  private var autoPlayNextEnabled: Boolean = true
+  private var currentRepeatMode: RepeatMode = RepeatMode.OFF
+
+  var onTrackCompleted: ((recordingId: String) -> Unit)? = null
 
   private val _state = MutableStateFlow(PlaybackState())
   val state: StateFlow<PlaybackState> = _state.asStateFlow()
@@ -63,6 +80,28 @@ class AudioPlaybackManager(private val scope: CoroutineScope) {
     val idx = SUPPORTED_SPEEDS.indexOfFirst { kotlin.math.abs(it - currentSpeed) < 0.01f }
     val nextSpeed = SUPPORTED_SPEEDS[(idx + 1) % SUPPORTED_SPEEDS.size]
     setPlaybackSpeed(nextSpeed)
+  }
+
+  fun setAutoPlayNext(enabled: Boolean) {
+    autoPlayNextEnabled = enabled
+    _state.value = _state.value.copy(autoPlayNext = enabled)
+  }
+
+  fun toggleAutoPlayNext(): Boolean {
+    setAutoPlayNext(!autoPlayNextEnabled)
+    return autoPlayNextEnabled
+  }
+
+  fun setRepeatMode(mode: RepeatMode) {
+    currentRepeatMode = mode
+    _state.value = _state.value.copy(repeatMode = mode)
+  }
+
+  fun cycleRepeatMode(): RepeatMode {
+    val modes = RepeatMode.entries
+    val next = modes[(modes.indexOf(currentRepeatMode) + 1) % modes.size]
+    setRepeatMode(next)
+    return next
   }
 
   fun skipBy(deltaMs: Int) {
@@ -112,6 +151,8 @@ class AudioPlaybackManager(private val scope: CoroutineScope) {
           playing = false,
           speechBoostEnabled = boostEnabled,
           playbackSpeed = currentSpeed,
+          autoPlayNext = autoPlayNextEnabled,
+          repeatMode = currentRepeatMode,
           error = "এই ডিভাইস বা ক্লাউডে অডিও ফাইলটি পাওয়া যায়নি",
         )
       return
@@ -135,15 +176,22 @@ class AudioPlaybackManager(private val scope: CoroutineScope) {
           setOnCompletionListener {
             progressJob?.cancel()
             releasePlayerOnly()
-            _state.value =
-              PlaybackState(
-                activeRecordingId = null,
-                playing = false,
-                positionMs = 0,
-                durationMs = 0,
-                speechBoostEnabled = boostEnabled,
-                playbackSpeed = currentSpeed,
-              )
+            val handler = onTrackCompleted
+            if (handler != null) {
+              handler(recordingId)
+            } else {
+              _state.value =
+                PlaybackState(
+                  activeRecordingId = null,
+                  playing = false,
+                  positionMs = 0,
+                  durationMs = 0,
+                  speechBoostEnabled = boostEnabled,
+                  playbackSpeed = currentSpeed,
+                  autoPlayNext = autoPlayNextEnabled,
+                  repeatMode = currentRepeatMode,
+                )
+            }
           }
           start()
         }
@@ -159,6 +207,8 @@ class AudioPlaybackManager(private val scope: CoroutineScope) {
           durationMs = mp.duration.coerceAtLeast(1),
           speechBoostEnabled = boostEnabled,
           playbackSpeed = currentSpeed,
+          autoPlayNext = autoPlayNextEnabled,
+          repeatMode = currentRepeatMode,
         )
       startProgressLoop()
     } catch (e: Exception) {
@@ -170,9 +220,16 @@ class AudioPlaybackManager(private val scope: CoroutineScope) {
           playing = false,
           speechBoostEnabled = boostEnabled,
           playbackSpeed = currentSpeed,
+          autoPlayNext = autoPlayNextEnabled,
+          repeatMode = currentRepeatMode,
           error = e.localizedMessage ?: "অডিও চালু করা যায়নি",
         )
     }
+  }
+
+  fun playFresh(context: Context, recordingId: String, file: File?) {
+    stop()
+    togglePlay(context, recordingId, file)
   }
 
   fun reportError(recordingId: String, message: String) {
@@ -183,6 +240,8 @@ class AudioPlaybackManager(private val scope: CoroutineScope) {
         playing = false,
         speechBoostEnabled = boostEnabled,
         playbackSpeed = currentSpeed,
+        autoPlayNext = autoPlayNextEnabled,
+        repeatMode = currentRepeatMode,
         error = message,
       )
   }
@@ -201,6 +260,8 @@ class AudioPlaybackManager(private val scope: CoroutineScope) {
       PlaybackState(
         speechBoostEnabled = boostEnabled,
         playbackSpeed = currentSpeed,
+        autoPlayNext = autoPlayNextEnabled,
+        repeatMode = currentRepeatMode,
       )
   }
 

@@ -52,6 +52,7 @@ data class PendingCloudUploadItem(
   val webhookAttempts: Int = 0,
   val syncAttempts: Int = 0,
   val lastAttemptEpochMs: Long = 0L,
+  val starred: Boolean = false,
 ) {
   fun toJson(): JSONObject =
     JSONObject().apply {
@@ -77,6 +78,7 @@ data class PendingCloudUploadItem(
       put("webhookAttempts", webhookAttempts)
       put("syncAttempts", syncAttempts)
       put("lastAttemptEpochMs", lastAttemptEpochMs)
+      put("starred", starred)
     }
 
   companion object {
@@ -120,10 +122,17 @@ data class PendingCloudUploadItem(
         webhookAttempts = obj.optInt("webhookAttempts", 0),
         syncAttempts = obj.optInt("syncAttempts", 0),
         lastAttemptEpochMs = obj.optLong("lastAttemptEpochMs", 0L),
+        starred = obj.optBoolean("starred", false),
       )
     }
   }
 }
+
+data class FlushProgress(
+  val completed: Int,
+  val total: Int,
+  val currentFileName: String,
+)
 
 /**
  * Durable offline-first backup queue + idempotent Cloud Vault / Website uploader.
@@ -153,8 +162,14 @@ object PendingCloudUploadManager {
   private val _isFlushingFlow = MutableStateFlow(false)
   val isFlushingFlow: StateFlow<Boolean> = _isFlushingFlow.asStateFlow()
 
+  private val _flushProgressFlow = MutableStateFlow<FlushProgress?>(null)
+  val flushProgressFlow: StateFlow<FlushProgress?> = _flushProgressFlow.asStateFlow()
+
   private val _isOnlineFlow = MutableStateFlow(true)
   val isOnlineFlow: StateFlow<Boolean> = _isOnlineFlow.asStateFlow()
+
+  private val _lastErrorFlow = MutableStateFlow<String?>(null)
+  val lastErrorFlow: StateFlow<String?> = _lastErrorFlow.asStateFlow()
 
   fun isNetworkAvailable(context: Context): Boolean {
     val cm = context.applicationContext.getSystemService(ConnectivityManager::class.java) ?: return false
@@ -198,6 +213,18 @@ object PendingCloudUploadManager {
 
   suspend fun enqueue(context: Context, item: PendingCloudUploadItem) {
     val appCtx = context.applicationContext
+    val minDurationSec = LocalPrefsStore(appCtx).minRecordingDurationSeconds
+    if (
+      minDurationSec > 0 &&
+        item.callDirection != CallDirection.MANUAL.name &&
+        item.durationSeconds in 1L until minDurationSec.toLong()
+    ) {
+      try {
+        File(item.localVaultPath).takeIf { it.exists() }?.delete()
+      } catch (_: Exception) {}
+      Log.i(TAG, "Skipped short queued recording (${item.durationSeconds}s < ${minDurationSec}s): ${item.displayFileName}")
+      return
+    }
     queueMutex.withLock {
       ensureLoadedLocked(appCtx)
       val duplicate =
@@ -210,6 +237,31 @@ object PendingCloudUploadManager {
         persistLocked(appCtx)
       }
       syncSnapshotLocked()
+    }
+  }
+
+  suspend fun pruneShortQueuedItems(context: Context, minDurationSec: Int): Int {
+    if (minDurationSec <= 0) return 0
+    val appCtx = context.applicationContext
+    return queueMutex.withLock {
+      ensureLoadedLocked(appCtx)
+      val toRemove =
+        queueItems.filter { item ->
+          !item.recordCreated &&
+            item.callDirection != CallDirection.MANUAL.name &&
+            item.durationSeconds in 1L until minDurationSec.toLong()
+        }
+      if (toRemove.isEmpty()) return@withLock 0
+      val removeIds = toRemove.map { it.id }.toSet()
+      queueItems.removeAll { it.id in removeIds }
+      persistLocked(appCtx)
+      syncSnapshotLocked()
+      toRemove.forEach { item ->
+        try {
+          File(item.localVaultPath).takeIf { it.exists() }?.delete()
+        } catch (_: Exception) {}
+      }
+      toRemove.size
     }
   }
 
@@ -258,18 +310,25 @@ object PendingCloudUploadManager {
             if (isBatchFlush) "batch_${UUID.randomUUID().toString().replace("-", "").take(16)}"
             else ""
 
+          val eligibleSnapshot =
+            snapshot.filter { it.ownerUserId.isBlank() || it.ownerUserId == uid }
+          val totalEligible = eligibleSnapshot.size
+          var processedIndex = 0
           val nowEpochMs = System.currentTimeMillis()
-          for (initialItem in snapshot) {
+          for (initialItem in eligibleSnapshot) {
             if (!isNetworkAvailable(appCtx)) break
-            // Never upload one user's locally saved recordings into a different signed-in account.
-            if (initialItem.ownerUserId.isNotBlank() && initialItem.ownerUserId != uid) {
-              continue
-            }
+            _flushProgressFlow.value =
+              FlushProgress(
+                completed = processedIndex,
+                total = totalEligible,
+                currentFileName = initialItem.displayFileName,
+              )
 
             var item = initialItem
             if (!forceRetry && item.syncAttempts > 0 && item.lastAttemptEpochMs > 0L) {
               val waitMs = retryBackoffMs(item.syncAttempts)
               if (nowEpochMs - item.lastAttemptEpochMs < waitMs) {
+                processedIndex += 1
                 continue
               }
             }
@@ -320,6 +379,7 @@ object PendingCloudUploadManager {
                 audioMimeType = item.audioMimeType,
                 deviceId = deviceId,
                 deviceName = deviceName,
+                starred = item.starred,
               )
 
             if (!item.recordCreated) {
@@ -357,16 +417,40 @@ object PendingCloudUploadManager {
                   )
                 }
               if (chunkRes == null || chunkRes.isFailure) {
-                Log.w(TAG, "Chunk upload interrupted for ${item.displayFileName}; backing off")
+                val nextSyncAttempts = item.syncAttempts + 1
+                val rawErr =
+                  when {
+                    chunkRes == null -> "টাইমআউট (ইন্টারনেট ধীর বা ব্যাকগ্রাউন্ড সীমা)"
+                    else -> chunkRes.exceptionOrNull()?.message?.take(140).orEmpty()
+                      .ifBlank { "অজানা ক্লাউড ত্রুটি" }
+                  }
+                val friendlyErr = "অডিও সিঙ্ক ব্যর্থ (চেষ্টা $nextSyncAttempts): $rawErr"
+                Log.w(TAG, "Chunk upload interrupted for ${item.displayFileName}: $friendlyErr")
+                _lastErrorFlow.value = friendlyErr
+                if (item.recordCreated && isNetworkAvailable(appCtx)) {
+                  withTimeoutOrNull(10_000L) {
+                    repository.updateRecordingUploadStatus(
+                      userId = uid,
+                      recordingId = item.targetRecordingId,
+                      status =
+                        if (nextSyncAttempts >= 4) UploadStatus.FAILED else UploadStatus.PENDING,
+                      endpoint = targetUrl,
+                      httpCode = 0,
+                      serverResponse = friendlyErr.take(450),
+                      uploadedAtEpochMs = 0L,
+                    )
+                  }
+                }
                 item =
                   item.copy(
-                    syncAttempts = item.syncAttempts + 1,
+                    syncAttempts = nextSyncAttempts,
                     lastAttemptEpochMs = System.currentTimeMillis(),
                   )
                 updateItem(appCtx, item)
                 if (!isNetworkAvailable(appCtx)) break
                 continue
               }
+              _lastErrorFlow.value = null
               item = item.copy(chunksUploaded = true, syncAttempts = 0, lastAttemptEpochMs = 0L)
               updateItem(appCtx, item)
             }
@@ -448,12 +532,34 @@ object PendingCloudUploadManager {
               }
             }
 
+            if (item.recordCreated && item.chunksUploaded && !shouldSendWebhook) {
+              // Ensure Cloud-Vault-only uploads clear the stale offline PENDING text & badge.
+              withTimeoutOrNull(NETWORK_OP_TIMEOUT_MS) {
+                repository.updateRecordingUploadStatus(
+                  userId = uid,
+                  recordingId = item.targetRecordingId,
+                  status = UploadStatus.UPLOADED,
+                  endpoint = targetUrl,
+                  httpCode = 200,
+                  serverResponse = "ক্লাউড ভল্টে অডিও সিঙ্ক সম্পন্ন ✓",
+                  uploadedAtEpochMs = System.currentTimeMillis(),
+                )
+              }
+            }
+
             if (item.recordCreated && item.chunksUploaded && (!shouldSendWebhook || item.webhookCompleted)) {
               removeItem(appCtx, item.id)
               uploadedNow += 1
               val viaWebhook = shouldSendWebhook && item.webhookCompleted
               completedForNotif += Triple(item, viaWebhook, deviceName)
             }
+            processedIndex += 1
+            _flushProgressFlow.value =
+              FlushProgress(
+                completed = processedIndex,
+                total = totalEligible,
+                currentFileName = item.displayFileName,
+              )
           }
 
           if (completedForNotif.size == 1) {
@@ -539,13 +645,13 @@ object PendingCloudUploadManager {
             }
           }
 
+          val remainingAfterFlush = _pendingCountFlow.value
           if (uploadedNow > 0) {
-            val remaining = _pendingCountFlow.value
             val statusText =
-              if (remaining == 0) {
+              if (remainingAfterFlush == 0) {
                 "${uploadedNow}টি নতুন ব্যাকআপ রেকর্ডিং ওয়েবসাইটে আপলোড সম্পন্ন ✓"
               } else {
-                "${uploadedNow}টি আপলোড হয়েছে (${remaining}টি ব্যাকআপ অপেক্ষমাণ)"
+                "${uploadedNow}টি আপলোড হয়েছে (${remainingAfterFlush}টি ব্যাকআপ অপেক্ষমাণ)"
               }
             withTimeoutOrNull(15_000L) {
               repository.updateRemoteSyncState(
@@ -553,12 +659,30 @@ object PendingCloudUploadManager {
                 folderLabel = prefs.deviceCallFolderLabel,
                 status = statusText,
                 deviceId = deviceId,
-                pendingBackupCount = remaining.toLong(),
+                pendingBackupCount = remainingAfterFlush.toLong(),
+              )
+            }
+          } else if (remainingAfterFlush > 0) {
+            val latestErr = _lastErrorFlow.value?.trim().orEmpty()
+            val statusText =
+              if (latestErr.isNotEmpty()) {
+                "${remainingAfterFlush}টি অপেক্ষমাণ • $latestErr".take(195)
+              } else {
+                "${remainingAfterFlush}টি ব্যাকআপ আপলোডের অপেক্ষায় আছে..."
+              }
+            withTimeoutOrNull(15_000L) {
+              repository.updateRemoteSyncState(
+                userId = uid,
+                folderLabel = prefs.deviceCallFolderLabel,
+                status = statusText,
+                deviceId = deviceId,
+                pendingBackupCount = remainingAfterFlush.toLong(),
               )
             }
           }
         } finally {
           _isFlushingFlow.value = false
+          _flushProgressFlow.value = null
           refreshState(appCtx)
         }
         uploadedNow
@@ -592,6 +716,7 @@ object PendingCloudUploadManager {
     contactName: String,
     notes: String,
     tags: List<String>,
+    phoneNumber: String? = null,
   ): Boolean {
     if (recordingId.isBlank()) return false
     val appCtx = context.applicationContext
@@ -599,12 +724,33 @@ object PendingCloudUploadManager {
       ensureLoadedLocked(appCtx)
       val idx = queueItems.indexOfFirst { it.targetRecordingId == recordingId }
       if (idx < 0) return@withLock false
+      val cleanPhone =
+        phoneNumber?.trim()?.take(60)?.takeIf { it.isNotEmpty() } ?: queueItems[idx].phoneNumber
       queueItems[idx] =
         queueItems[idx].copy(
+          phoneNumber = cleanPhone,
           contactName = contactName.trim().take(100),
           notes = notes.trim().take(500),
           tags = tags.map { it.trim().removePrefix("#").trim() }.filter { it.isNotEmpty() }.take(10),
         )
+      persistLocked(appCtx)
+      syncSnapshotLocked()
+      true
+    }
+  }
+
+  suspend fun updateStarredByRecordingId(
+    context: Context,
+    recordingId: String,
+    starred: Boolean,
+  ): Boolean {
+    if (recordingId.isBlank()) return false
+    val appCtx = context.applicationContext
+    return queueMutex.withLock {
+      ensureLoadedLocked(appCtx)
+      val idx = queueItems.indexOfFirst { it.targetRecordingId == recordingId }
+      if (idx < 0) return@withLock false
+      queueItems[idx] = queueItems[idx].copy(starred = starred)
       persistLocked(appCtx)
       syncSnapshotLocked()
       true

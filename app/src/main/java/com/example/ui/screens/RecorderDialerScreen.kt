@@ -96,8 +96,13 @@ import com.example.model.UserConfig
 import com.example.recording.LiveRecorderState
 import com.example.shizuku.ShizukuUiState
 import com.example.ui.DeviceFolderUiState
+import com.example.ui.components.AdbCommandRunnerCard
+import com.example.ui.components.AudioDiagnosticCard
+import com.example.ui.components.CallDurationTrendCard
+import com.example.ui.components.CloudStorageUsageCard
 import com.example.ui.components.DeviceCallFolderCard
 import com.example.ui.components.PermissionSetupGuideDialog
+import com.example.ui.components.SmartRecordingRulesCard
 import com.example.ui.security.AppLockSettingsCard
 import com.example.ui.theme.AmberContainer
 import com.example.ui.theme.AmberWarning
@@ -156,6 +161,10 @@ fun RecorderDialerScreen(
   onDisconnectDeviceCallFolder: () -> Unit = {},
   onToggleAutoRecord: (Boolean) -> Unit,
   onToggleAutoSpeaker: (Boolean) -> Unit,
+  minRecordingDurationSeconds: Int = 0,
+  onSelectMinRecordingDuration: (Int) -> Unit = {},
+  cloudStorageQuotaMb: Int = 500,
+  onCycleCloudStorageQuotaMb: () -> Unit = {},
   onRenameDevice: (deviceId: String, newName: String) -> Unit = { _, _ -> },
   onRemoveDevice: (deviceId: String) -> Unit = {},
   onToggleDeviceAutoRecord: (deviceId: String, enabled: Boolean) -> Unit = { _, _ -> },
@@ -298,6 +307,26 @@ fun RecorderDialerScreen(
           }
         }
       }
+    }
+
+    // 1.5 Cross-Device Cloud Storage Usage Meter
+    item(key = "cloud_storage_usage_meter") {
+      CloudStorageUsageCard(
+        recordings = recordings,
+        devices = devices,
+        currentDeviceId = currentDeviceId,
+        quotaMb = cloudStorageQuotaMb,
+        onCycleQuotaMb = onCycleCloudStorageQuotaMb,
+        onDeviceClick = onOpenDeviceRecordings,
+      )
+    }
+
+    // 1.6 7-Day Call Duration Trend Chart across Synced Devices
+    item(key = "call_duration_trend_chart") {
+      CallDurationTrendCard(
+        recordings = recordings,
+        devices = devices,
+      )
     }
 
     // 2. Smart Sequential Permission Checklist & One-Tap Setup Banner
@@ -757,6 +786,19 @@ fun RecorderDialerScreen(
             testTag = "shizuku_action_button",
           )
 
+          AdbCommandRunnerCard(
+            shizukuState = shizukuState,
+            onRunCommands = onProvisionViaShizuku,
+            onRequestShizukuPermission = onRequestShizukuPermission,
+            onOpenShizukuApp = onOpenShizukuApp,
+            onOpenDeveloperOptions = onOpenDeveloperOptions,
+          )
+
+          AudioDiagnosticCard(
+            onOpenAccessibilitySettings = onOpenAccessibilitySettings,
+            onOpenAutoLaunchSettings = onOpenAutoLaunchSettings,
+          )
+
           DefaultDialerSetupRow(
             title = "অটো-রেকর্ড ও স্পষ্ট কল ভয়েস (Accessibility)",
             subtitle =
@@ -771,7 +813,7 @@ fun RecorderDialerScreen(
           )
 
           DefaultDialerSetupRow(
-            title = "Restricted Settings ও Auto-Launch (Realme/OPPO/MI)",
+            title = "Restricted Settings ও Auto-Launch (Tecno/OPPO/MI)",
             subtitle =
               if (hasAccessibilityService)
                 "Accessibility সুইচ বন্ধ বা কল মিস হলে এখান থেকে App Info ও Auto-launch খুলুন"
@@ -891,6 +933,15 @@ fun RecorderDialerScreen(
         onToggleMoveAndHideOriginal = onToggleMoveAndHideDeviceFiles,
         onTogglePreferSystemRecorder = onTogglePreferDeviceRecorder,
         onDisconnectFolder = onDisconnectDeviceCallFolder,
+        onOpenAutoLaunchSettings = onOpenAutoLaunchSettings,
+      )
+    }
+
+    // 5c. Smart Recording Rules (Minimum Call Duration)
+    item {
+      SmartRecordingRulesCard(
+        minDurationSeconds = minRecordingDurationSeconds,
+        onSelectMinDuration = onSelectMinRecordingDuration,
       )
     }
 

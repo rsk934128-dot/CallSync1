@@ -78,6 +78,7 @@ service cloud.firestore {
               (!('audioMimeType' in data) || (data.audioMimeType is string && data.audioMimeType.size() <= 60)) &&
               (!('deviceId' in data) || (data.deviceId is string && data.deviceId.size() <= 128)) &&
               (!('deviceName' in data) || (data.deviceName is string && data.deviceName.size() <= 80)) &&
+              (!('starred' in data) || data.starred is bool) &&
               data.createdAt is timestamp && data.createdAt <= request.time &&
               data.updatedAt is timestamp && data.updatedAt <= request.time;
     }
@@ -168,7 +169,7 @@ service cloud.firestore {
         allow create: if isOwner(userId) &&
                          isValidId(recordingId) &&
                          incoming().keys().hasAll(['userId', 'phoneNumber', 'contactName', 'callDirection', 'durationSeconds', 'fileSizeBytes', 'localFilePath', 'fileName', 'notes', 'uploadStatus', 'webhookEndpoint', 'httpResponseCode', 'serverResponse', 'uploadedAtEpochMs', 'createdAt', 'updatedAt']) &&
-                         incoming().keys().hasOnly(['userId', 'phoneNumber', 'contactName', 'callDirection', 'durationSeconds', 'fileSizeBytes', 'localFilePath', 'fileName', 'notes', 'tags', 'uploadStatus', 'webhookEndpoint', 'httpResponseCode', 'serverResponse', 'uploadedAtEpochMs', 'audioUrl', 'audioChunkCount', 'audioMimeType', 'deviceId', 'deviceName', 'createdAt', 'updatedAt']) &&
+                         incoming().keys().hasOnly(['userId', 'phoneNumber', 'contactName', 'callDirection', 'durationSeconds', 'fileSizeBytes', 'localFilePath', 'fileName', 'notes', 'tags', 'uploadStatus', 'webhookEndpoint', 'httpResponseCode', 'serverResponse', 'uploadedAtEpochMs', 'audioUrl', 'audioChunkCount', 'audioMimeType', 'deviceId', 'deviceName', 'starred', 'createdAt', 'updatedAt']) &&
                          isValidCallRecording(incoming(), userId);
 
         allow update: if isOwner(userId) &&
@@ -177,12 +178,14 @@ service cloud.firestore {
                          incoming().userId == existing().userId &&
                          incoming().createdAt == existing().createdAt &&
                          (
-                           // Action 1: Edit contact name, notes, or custom tags
-                           incoming().diff(existing()).affectedKeys().hasOnly(['contactName', 'notes', 'tags', 'updatedAt']) ||
+                           // Action 1: Edit phone number, contact name, notes, or custom tags
+                           incoming().diff(existing()).affectedKeys().hasOnly(['phoneNumber', 'contactName', 'notes', 'tags', 'updatedAt']) ||
                            // Action 2: Update website upload / webhook sync status
                            incoming().diff(existing()).affectedKeys().hasOnly(['uploadStatus', 'webhookEndpoint', 'httpResponseCode', 'serverResponse', 'uploadedAtEpochMs', 'audioUrl', 'updatedAt']) ||
                            // Action 3: Update cloud audio chunk count / URL for web playback
-                           incoming().diff(existing()).affectedKeys().hasOnly(['audioUrl', 'audioChunkCount', 'audioMimeType', 'updatedAt'])
+                           incoming().diff(existing()).affectedKeys().hasOnly(['audioUrl', 'audioChunkCount', 'audioMimeType', 'updatedAt']) ||
+                           // Action 4: Sync starred favorite status across devices
+                           incoming().diff(existing()).affectedKeys().hasOnly(['starred', 'updatedAt'])
                          );
 
         allow delete: if isOwner(userId) && isValidId(recordingId);

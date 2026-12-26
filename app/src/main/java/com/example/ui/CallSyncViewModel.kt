@@ -24,13 +24,16 @@ import com.example.recording.AudioPlaybackManager
 import com.example.recording.AudioShareHelper
 import com.example.recording.CallMonitorService
 import com.example.recording.CallRecorderService
+import com.example.recording.CsvReportExporter
 import com.example.recording.DeviceCallFolderImporter
 import com.example.recording.DeviceIdentityManager
+import com.example.recording.FlushProgress
 import com.example.recording.HiddenVaultStorage
 import com.example.recording.LiveRecorderState
 import com.example.recording.PendingCloudUploadManager
 import com.example.recording.PlaybackState
 import com.example.recording.RecorderStateHolder
+import com.example.recording.RepeatMode
 import com.example.recording.StorageCleanupManager
 import com.example.recording.StorageCleanupSummary
 import com.example.recording.SyncNotificationHelper
@@ -153,11 +156,32 @@ class CallSyncViewModel(
   private val _sharingRecordingId = MutableStateFlow<String?>(null)
   val sharingRecordingId: StateFlow<String?> = _sharingRecordingId.asStateFlow()
 
+  private val _isExportingCsv = MutableStateFlow(false)
+  val isExportingCsv: StateFlow<Boolean> = _isExportingCsv.asStateFlow()
+
+  private val _downloadAllProgress = MutableStateFlow<Pair<Int, Int>?>(null)
+  val downloadAllProgress: StateFlow<Pair<Int, Int>?> = _downloadAllProgress.asStateFlow()
+
+  val flushProgress: StateFlow<FlushProgress?> = PendingCloudUploadManager.flushProgressFlow
+  val lastSyncError: StateFlow<String?> = PendingCloudUploadManager.lastErrorFlow
+  val pendingQueueCount: StateFlow<Int> = PendingCloudUploadManager.pendingCountFlow
+  val isOnlineFlow: StateFlow<Boolean> = PendingCloudUploadManager.isOnlineFlow
+
+  private val _minRecordingDurationSeconds =
+    MutableStateFlow(prefsStore.minRecordingDurationSeconds)
+  val minRecordingDurationSeconds: StateFlow<Int> = _minRecordingDurationSeconds.asStateFlow()
+
+  private val _cloudStorageQuotaMb = MutableStateFlow(prefsStore.cloudStorageQuotaMb)
+  val cloudStorageQuotaMb: StateFlow<Int> = _cloudStorageQuotaMb.asStateFlow()
+
   private var pendingVaultPrefWrites = 0
   private var autoCleanupAttemptedThisSession = false
   private val cloudSyncMutex = Mutex()
   private val autoSyncedAttemptIds = HashSet<String>()
+  private val inFlightStarOverrides = mutableMapOf<String, Boolean>()
+  private var playbackQueue: List<CallRecording> = emptyList()
   private var batchUploadJob: kotlinx.coroutines.Job? = null
+  private var downloadAllJob: kotlinx.coroutines.Job? = null
 
   val userConfigState: StateFlow<UiState<UserConfig?>> =
     repository
@@ -240,12 +264,23 @@ class CallSyncViewModel(
               audioMimeType = item.audioMimeType,
               deviceId = currentDeviceId,
               deviceName = deviceName,
+              starred = item.starred || item.targetRecordingId in prefsStore.getStarredRecordingIds(currentUserId),
               createdAt = ts,
               updatedAt = ts,
             )
           }
           .toList()
       val combined = localOnlyRecords + remoteList
+      val mergedStars = LinkedHashSet<String>()
+      for (rec in combined) {
+        val override = inFlightStarOverrides[rec.id]
+        val isStarred = override ?: rec.starred
+        if (isStarred) mergedStars.add(rec.id)
+      }
+      if (_starredIds.value != mergedStars) {
+        _starredIds.value = mergedStars
+        prefsStore.setStarredRecordingIds(currentUserId, mergedStars)
+      }
       maybeRunDailyAutoCleanupAndRefreshSummary(combined)
       UiState.Success(combined) as UiState<List<CallRecording>>
     }
@@ -326,6 +361,13 @@ class CallSyncViewModel(
     if (currentUserId.isNotBlank()) {
       prefsStore.lastSignedInUserId = currentUserId
     }
+    playbackManager.setAutoPlayNext(prefsStore.autoPlayNextRecording)
+    playbackManager.setRepeatMode(RepeatMode.safeValueOf(prefsStore.playbackRepeatMode))
+    playbackManager.onTrackCompleted = { finishedId ->
+      viewModelScope.launch {
+        handleTrackCompleted(finishedId)
+      }
+    }
     viewModelScope.launch {
       PendingCloudUploadManager.pendingCountFlow.collect { pending ->
         _deviceFolderState.update { it.copy(pendingBackupCount = pending) }
@@ -385,6 +427,18 @@ class CallSyncViewModel(
   }
 
   private suspend fun registerCurrentDeviceHeartbeat(autoRecordOverride: Boolean? = null) {
+    val pendingCount = PendingCloudUploadManager.pendingCountFlow.value
+    val lastErr = PendingCloudUploadManager.lastErrorFlow.value?.trim().orEmpty()
+    val heartbeatStatus: String? =
+      if (pendingCount > 0) {
+        if (lastErr.isNotEmpty()) {
+          "${pendingCount}টি অপেক্ষমাণ • $lastErr".take(195)
+        } else {
+          "${pendingCount}টি ব্যাকআপ আপলোডের অপেক্ষায় আছে..."
+        }
+      } else {
+        null
+      }
     val result =
       repository.upsertCurrentDevice(
         userId = currentUserId,
@@ -394,7 +448,8 @@ class CallSyncViewModel(
         osVersion = DeviceIdentityManager.getOsVersionLabel(),
         autoRecordEnabled = autoRecordOverride ?: prefsStore.autoRecordCalls,
         folderLabel = prefsStore.deviceCallFolderLabel,
-        pendingBackupCount = PendingCloudUploadManager.pendingCountFlow.value.toLong(),
+        pendingBackupCount = pendingCount.toLong(),
+        remoteSyncStatus = heartbeatStatus,
       )
     result.getOrNull()?.let { authoritativeName ->
       if (authoritativeName.isNotBlank()) {
@@ -470,7 +525,12 @@ class CallSyncViewModel(
     CallRecorderService.stopRecording(context)
   }
 
-  fun togglePlay(recording: CallRecording) {
+  fun togglePlay(recording: CallRecording, queueContext: List<CallRecording> = emptyList()) {
+    if (queueContext.isNotEmpty()) {
+      playbackQueue = queueContext
+    } else if (playbackQueue.isEmpty()) {
+      playbackQueue = (recordingsState.value as? UiState.Success)?.data.orEmpty()
+    }
     val localFile =
       HiddenVaultStorage.resolvePlayableFile(
         context = appContext,
@@ -504,6 +564,137 @@ class CallSyncViewModel(
     playbackManager.togglePlay(appContext, recording.id, null)
   }
 
+  private fun playRecordingFresh(recording: CallRecording) {
+    val localFile =
+      HiddenVaultStorage.resolvePlayableFile(
+        context = appContext,
+        localFilePath = recording.localFilePath,
+        recordingId = recording.id,
+        fileName = recording.fileName,
+      )
+    if (localFile != null) {
+      playbackManager.playFresh(appContext, recording.id, localFile)
+      return
+    }
+
+    if (recording.audioUrl.isNotBlank() || recording.audioChunkCount > 0L) {
+      playbackManager.setLoading(recording.id)
+      viewModelScope.launch {
+        val result = repository.downloadCloudAudioToVault(appContext, currentUserId, recording)
+        result
+          .onSuccess { cachedVaultFile ->
+            playbackManager.playFresh(appContext, recording.id, cachedVaultFile)
+          }
+          .onFailure { err ->
+            playbackManager.reportError(
+              recording.id,
+              err.localizedMessage ?: "ক্লাউড থেকে অডিও নামানো যায়নি",
+            )
+          }
+      }
+      return
+    }
+
+    playbackManager.playFresh(appContext, recording.id, null)
+  }
+
+  private fun handleTrackCompleted(finishedId: String) {
+    val state = playbackState.value
+    val queue = effectivePlaybackQueue()
+    if (queue.isEmpty()) {
+      playbackManager.stop()
+      return
+    }
+    if (state.repeatMode == RepeatMode.ONE) {
+      val current = queue.firstOrNull { it.id == finishedId }
+      if (current != null) {
+        playRecordingFresh(current)
+      } else {
+        playbackManager.stop()
+      }
+      return
+    }
+    if (!state.autoPlayNext) {
+      playbackManager.stop()
+      return
+    }
+    val idx = queue.indexOfFirst { it.id == finishedId }
+    val nextIdx = idx + 1
+    when {
+      nextIdx in queue.indices -> playRecordingFresh(queue[nextIdx])
+      state.repeatMode == RepeatMode.ALL && queue.isNotEmpty() -> playRecordingFresh(queue.first())
+      else -> playbackManager.stop()
+    }
+  }
+
+  private fun effectivePlaybackQueue(): List<CallRecording> {
+    if (playbackQueue.isNotEmpty()) return playbackQueue
+    return (recordingsState.value as? UiState.Success)?.data.orEmpty()
+  }
+
+  fun playNextInQueue() {
+    val queue = effectivePlaybackQueue()
+    if (queue.isEmpty()) return
+    val currentId = playbackState.value.activeRecordingId ?: playbackState.value.loadingRecordingId
+    val idx = queue.indexOfFirst { it.id == currentId }
+    val nextIdx = if (idx < 0) 0 else (idx + 1) % queue.size
+    playRecordingFresh(queue[nextIdx])
+  }
+
+  fun playPreviousInQueue() {
+    val queue = effectivePlaybackQueue()
+    if (queue.isEmpty()) return
+    val currentId = playbackState.value.activeRecordingId ?: playbackState.value.loadingRecordingId
+    val idx = queue.indexOfFirst { it.id == currentId }
+    val prevIdx = if (idx <= 0) queue.lastIndex else idx - 1
+    playRecordingFresh(queue[prevIdx])
+  }
+
+  fun stopPlayback() {
+    playbackManager.stop()
+  }
+
+  fun toggleAutoPlayNext() {
+    val enabled = playbackManager.toggleAutoPlayNext()
+    prefsStore.autoPlayNextRecording = enabled
+    _actionMessage.value =
+      if (enabled) "অটো-পরবর্তী কল প্লে চালু হয়েছে ✓"
+      else "অটো-পরবর্তী কল প্লে বন্ধ করা হয়েছে"
+  }
+
+  fun cycleRepeatMode() {
+    val mode = playbackManager.cycleRepeatMode()
+    prefsStore.playbackRepeatMode = mode.name
+    _actionMessage.value = mode.labelBn
+  }
+
+  fun setMinRecordingDurationSeconds(seconds: Int) {
+    val clean = seconds.coerceIn(0, 120)
+    prefsStore.minRecordingDurationSeconds = clean
+    _minRecordingDurationSeconds.value = clean
+    if (clean > 0) {
+      viewModelScope.launch {
+        val pruned = PendingCloudUploadManager.pruneShortQueuedItems(appContext, clean)
+        _actionMessage.value =
+          if (pruned > 0) {
+            "${clean} সেকেন্ডের কম কল অটো-বাদ যাবে ✓ (কিউ থেকে ${pruned}টি ছোট কল পরিষ্কার হয়েছে)"
+          } else {
+            "${clean} সেকেন্ডের কম স্থায়ী কল অটো-বাদ যাবে ✓"
+          }
+      }
+    } else {
+      _actionMessage.value = "সব কলই সংরক্ষিত হবে"
+    }
+  }
+
+  fun cycleCloudStorageQuotaMb() {
+    val next = com.example.ui.components.nextCloudStorageQuotaMb(_cloudStorageQuotaMb.value)
+    prefsStore.cloudStorageQuotaMb = next
+    _cloudStorageQuotaMb.value = next
+    val label = com.example.ui.components.formatQuotaLabel(next)
+    _actionMessage.value = "ক্লাউড স্টোরেজ লক্ষ্যমাত্রা: $label"
+  }
+
   fun seekAudio(positionMs: Int) {
     playbackManager.seekTo(positionMs)
   }
@@ -526,13 +717,30 @@ class CallSyncViewModel(
 
   fun toggleStarRecording(recordingId: String) {
     if (recordingId.isBlank()) return
-    val next = prefsStore.toggleStarredRecording(currentUserId, recordingId)
-    val nowStarred = recordingId in next
-    _starredIds.value = next
+    val prevStarred = recordingId in _starredIds.value
+    val nextStarred = !prevStarred
+    inFlightStarOverrides[recordingId] = nextStarred
+    _starredIds.value = prefsStore.setRecordingStarred(currentUserId, recordingId, nextStarred)
     _actionMessage.value =
-      if (nowStarred) "কলটি স্টার করা হয়েছে — ৩০ দিনের অটো-ডিলিট থেকে সুরক্ষিত ★"
+      if (nextStarred) "কলটি স্টার করা হয়েছে — দুই ফোনেই সিঙ্ক ও অটো-ডিলিট থেকে সুরক্ষিত ★"
       else "স্টার চিহ্ন সরানো হয়েছে"
     refreshStorageSummary()
+
+    viewModelScope.launch {
+      try {
+        if (PendingCloudUploadManager.isRecordingQueued(recordingId)) {
+          PendingCloudUploadManager.updateStarredByRecordingId(appContext, recordingId, nextStarred)
+        } else {
+          val res = repository.updateRecordingStarred(currentUserId, recordingId, nextStarred)
+          if (res.isFailure) {
+            _starredIds.value = prefsStore.setRecordingStarred(currentUserId, recordingId, prevStarred)
+            _actionMessage.value = "স্টার ক্লাউডে সিঙ্ক করা যায়নি — ইন্টারনেট চেক করুন"
+          }
+        }
+      } finally {
+        inFlightStarOverrides.remove(recordingId)
+      }
+    }
   }
 
   fun toggleAutoDeleteAfter30Days(enabled: Boolean) {
@@ -682,6 +890,151 @@ class CallSyncViewModel(
     }
   }
 
+  fun exportCsvReport(
+    activityContext: Context,
+    recordings: List<CallRecording>,
+    deviceNameResolver: (CallRecording) -> String = { it.deviceName },
+  ) {
+    if (_isExportingCsv.value) return
+    if (recordings.isEmpty()) {
+      _actionMessage.value = "এক্সপোর্ট করার মতো কোনো কল রেকর্ডিং নেই"
+      return
+    }
+    viewModelScope.launch {
+      _isExportingCsv.value = true
+      try {
+        val file =
+          CsvReportExporter.writeReportFile(
+            context = appContext,
+            recordings = recordings,
+            deviceNameResolver = deviceNameResolver,
+          )
+        val res =
+          CsvReportExporter.launchShareChooser(
+            activityContext = activityContext,
+            reportFile = file,
+            recordCount = recordings.size,
+          )
+        if (res.isFailure) {
+          _actionMessage.value =
+            "CSV শেয়ার স্ক্রিন খোলা যায়নি: ${res.exceptionOrNull()?.localizedMessage ?: "ত্রুটি"}"
+        } else {
+          _actionMessage.value = "${recordings.size}টি কলের CSV রিপোর্ট তৈরি হয়েছে ✓"
+        }
+      } catch (e: Exception) {
+        _actionMessage.value = "CSV রিপোর্ট তৈরি ব্যর্থ: ${e.localizedMessage ?: "ত্রুটি"}"
+      } finally {
+        _isExportingCsv.value = false
+      }
+    }
+  }
+
+  fun downloadRecentCloudRecordings(
+    recordings: List<CallRecording>,
+    maxCount: Int = 20,
+  ) {
+    if (downloadAllJob?.isActive == true) {
+      _actionMessage.value = "সাম্প্রতিক কল ডাউনলোড ইতিমধ্যেই চলছে..."
+      return
+    }
+    if (!PendingCloudUploadManager.isNetworkAvailable(appContext)) {
+      _actionMessage.value = "ইন্টারনেট নেই — অফলাইন ডাউনলোডের জন্য Wi-Fi বা মোবাইল ডাটা চালু করুন"
+      return
+    }
+    downloadAllJob =
+      viewModelScope.launch {
+        val targets =
+          withContext(Dispatchers.IO) {
+            recordings
+              .asSequence()
+              .filter { it.id.isNotBlank() && (it.audioUrl.isNotBlank() || it.audioChunkCount > 0L) }
+              .take(maxCount)
+              .filter { rec ->
+                HiddenVaultStorage.resolvePlayableFile(
+                  context = appContext,
+                  localFilePath = rec.localFilePath,
+                  recordingId = rec.id,
+                  fileName = rec.fileName,
+                ) == null
+              }
+              .toList()
+          }
+
+        if (targets.isEmpty()) {
+          _actionMessage.value = "সাম্প্রতিক সব ক্লাউড কল ইতিমধ্যেই অফলাইনে সংরক্ষিত আছে ✓"
+          return@launch
+        }
+
+        val total = targets.size
+        var done = 0
+        var downloaded = 0
+        var failed = 0
+        _downloadAllProgress.value = 0 to total
+        try {
+          for (rec in targets) {
+            if (!PendingCloudUploadManager.isNetworkAvailable(appContext)) {
+              failed += (total - done)
+              break
+            }
+            val result = repository.downloadCloudAudioToVault(appContext, currentUserId, rec)
+            if (result.isSuccess) {
+              downloaded += 1
+            } else {
+              failed += 1
+            }
+            done += 1
+            _downloadAllProgress.value = done to total
+          }
+          refreshStorageSummary(recordings)
+          _actionMessage.value =
+            when {
+              downloaded > 0 && failed == 0 ->
+                "${downloaded}টি সাম্প্রতিক কল অফলাইনে শোনার জন্য ডাউনলোড সম্পন্ন ✓"
+              downloaded > 0 ->
+                "${downloaded}টি ডাউনলোড হয়েছে, ${failed}টি ব্যর্থ হয়েছে"
+              else ->
+                "ক্লাউড থেকে অডিও ডাউনলোড করা যায়নি — একটু পর আবার চেষ্টা করুন"
+            }
+        } finally {
+          _downloadAllProgress.value = null
+        }
+      }
+  }
+
+  fun retryAllPendingUploads(recordings: List<CallRecording>) {
+    if (!PendingCloudUploadManager.isNetworkAvailable(appContext)) {
+      _actionMessage.value = "ইন্টারনেট নেই — Wi-Fi বা মোবাইল ডাটা চালু হলে আবার রিট্রাই করুন"
+      return
+    }
+    viewModelScope.launch {
+      val hasQueue = PendingCloudUploadManager.hasPendingItems(appContext)
+      var flushedCount = 0
+      if (hasQueue) {
+        flushedCount = PendingCloudUploadManager.flushPendingUploads(appContext, forceRetry = true)
+      }
+      val remainingRemote =
+        recordings.filter {
+          !PendingCloudUploadManager.isRecordingQueued(it.id) &&
+            (UploadStatus.safeValueOf(it.uploadStatus) == UploadStatus.PENDING ||
+              UploadStatus.safeValueOf(it.uploadStatus) == UploadStatus.FAILED ||
+              (it.audioChunkCount == 0L && it.audioUrl.isBlank()))
+        }
+      if (remainingRemote.isNotEmpty()) {
+        uploadAllPending(remainingRemote)
+      } else if (hasQueue) {
+        val lastErr = PendingCloudUploadManager.lastErrorFlow.value
+        _actionMessage.value =
+          when {
+            flushedCount > 0 -> "${flushedCount}টি রেকর্ডিং ক্লাউডে সিঙ্ক সম্পন্ন ✓"
+            !lastErr.isNullOrBlank() -> lastErr
+            else -> "কিউতে থাকা রেকর্ডিং সিঙ্ক করার চেষ্টা সম্পন্ন হয়েছে"
+          }
+      } else {
+        _actionMessage.value = "সিঙ্ক করার মতো কোনো অপেক্ষমাণ রেকর্ডিং নেই ✓"
+      }
+    }
+  }
+
   fun uploadRecordingToWebsite(recording: CallRecording) {
     val targetUrl = prefsStore.webhookUrl.trim()
     if (recording.id.isBlank()) return
@@ -700,19 +1053,29 @@ class CallSyncViewModel(
       if (PendingCloudUploadManager.isRecordingQueued(recording.id)) {
         val flushed = PendingCloudUploadManager.flushPendingUploads(appContext, forceRetry = true)
         _uploadingIds.update { it - recording.id }
+        val lastErr = PendingCloudUploadManager.lastErrorFlow.value
         _actionMessage.value =
-          if (flushed > 0) "ফোনের রেকর্ডিং আপনার অ্যাকাউন্ট ক্লাউডে সিঙ্ক হয়েছে ✓"
-          else if (!PendingCloudUploadManager.isNetworkAvailable(appContext)) {
-            "ইন্টারনেট নেই — রেকর্ডিং ফোনের ভেতরে আপনার অ্যাকাউন্টে নিরাপদে সেভ আছে"
-          } else {
-            "রেকর্ডিংটি সিঙ্ক করার চেষ্টা চলছে — অনুগ্রহ করে একটু পর আবার দেখুন"
+          when {
+            flushed > 0 -> "ফোনের রেকর্ডিং আপনার অ্যাকাউন্ট ক্লাউডে সিঙ্ক হয়েছে ✓"
+            !PendingCloudUploadManager.isNetworkAvailable(appContext) ->
+              "ইন্টারনেট নেই — রেকর্ডিং ফোনের ভেতরে আপনার অ্যাকাউন্টে নিরাপদে সেভ আছে"
+            !lastErr.isNullOrBlank() -> lastErr
+            else -> "রেকর্ডিংটি সিঙ্ক করার চেষ্টা চলছে — অনুগ্রহ করে একটু পর আবার দেখুন"
           }
         return@launch
       }
 
       if (localFile == null || !localFile.exists() || localFile.length() <= 0L) {
         _uploadingIds.update { it - recording.id }
-        _actionMessage.value = "এই ডিভাইসের গোপন ভল্টে অডিও ফাইল পাওয়া যায়নি"
+        val sourceDevice = recording.deviceName.trim()
+        _actionMessage.value =
+          if (sourceDevice.isNotBlank() && recording.deviceId.isNotBlank() &&
+            recording.deviceId != DeviceIdentityManager.getDeviceId(appContext)
+          ) {
+            "অডিও ফাইলটি $sourceDevice-এ আছে — ওই ফোনে CallSync খুলে সিঙ্ক করুন"
+          } else {
+            "এই ডিভাইসের গোপন ভল্টে অডিও ফাইল পাওয়া যায়নি"
+          }
         return@launch
       }
 
@@ -1032,6 +1395,7 @@ class CallSyncViewModel(
     contactName: String,
     notes: String,
     tags: List<String> = emptyList(),
+    phoneNumber: String? = null,
   ) {
     viewModelScope.launch {
       if (PendingCloudUploadManager.isRecordingQueued(recordingId)) {
@@ -1042,16 +1406,24 @@ class CallSyncViewModel(
             contactName = contactName,
             notes = notes,
             tags = tags,
+            phoneNumber = phoneNumber,
           )
         _actionMessage.value =
-          if (ok) "ফোনের রেকর্ডিংয়ে নোট ও ট্যাগ সংরক্ষিত হয়েছে"
+          if (ok) "ফোনের রেকর্ডিংয়ের নম্বর, নোট ও ট্যাগ সংরক্ষিত হয়েছে"
           else "আপডেট করা যায়নি"
         return@launch
       }
       val result =
-        repository.updateRecordingMetadata(currentUserId, recordingId, contactName, notes, tags)
+        repository.updateRecordingMetadata(
+          userId = currentUserId,
+          recordingId = recordingId,
+          contactName = contactName,
+          notes = notes,
+          tags = tags,
+          phoneNumber = phoneNumber,
+        )
       _actionMessage.value =
-        if (result.isSuccess) "নোট ও ট্যাগ আপডেট হয়েছে"
+        if (result.isSuccess) "নম্বর, নোট ও ট্যাগ আপডেট হয়েছে ✓"
         else result.exceptionOrNull()?.localizedMessage ?: "আপডেট করা যায়নি"
     }
   }

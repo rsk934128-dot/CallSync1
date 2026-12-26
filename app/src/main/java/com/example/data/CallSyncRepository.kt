@@ -1,6 +1,7 @@
 package com.example.data
 
 import android.content.Context
+import android.util.Log
 import com.example.R
 import com.example.model.AudioQuality
 import com.example.model.CallDirection
@@ -372,6 +373,7 @@ class CallSyncRepository(
           "audioMimeType" to recording.audioMimeType.ifBlank { "audio/mp4" }.take(60),
           "deviceId" to recording.deviceId.trim().take(128),
           "deviceName" to recording.deviceName.trim().take(80),
+          "starred" to recording.starred,
           "createdAt" to FieldValue.serverTimestamp(),
           "updatedAt" to FieldValue.serverTimestamp(),
         )
@@ -391,6 +393,43 @@ class CallSyncRepository(
     contactName: String,
     notes: String,
     tags: List<String> = emptyList(),
+    phoneNumber: String? = null,
+  ): Result<Unit> {
+    val docPath = "users/$userId/recordings/$recordingId"
+    return try {
+      val uid = requireUserId()
+      check(uid == userId) { "Cross-user write blocked" }
+      require(recordingId.isNotBlank()) { "Recording ID required" }
+      val updates =
+        mutableMapOf<String, Any>(
+          "contactName" to contactName.trim().take(100),
+          "notes" to notes.trim().take(500),
+          "tags" to sanitizeTags(tags),
+          "updatedAt" to FieldValue.serverTimestamp(),
+        )
+      val cleanPhone = phoneNumber?.trim()?.take(60)
+      if (!cleanPhone.isNullOrEmpty()) {
+        updates["phoneNumber"] = cleanPhone
+      }
+      db.collection("users")
+        .document(userId)
+        .collection("recordings")
+        .document(recordingId)
+        .update(updates)
+        .await()
+      Result.success(Unit)
+    } catch (e: CancellationException) {
+      throw e
+    } catch (e: Exception) {
+      handleFirestoreError(e, OperationType.UPDATE, docPath)
+      Result.failure(e)
+    }
+  }
+
+  suspend fun updateRecordingStarred(
+    userId: String,
+    recordingId: String,
+    starred: Boolean,
   ): Result<Unit> {
     val docPath = "users/$userId/recordings/$recordingId"
     return try {
@@ -403,9 +442,7 @@ class CallSyncRepository(
         .document(recordingId)
         .update(
           mapOf(
-            "contactName" to contactName.trim().take(100),
-            "notes" to notes.trim().take(500),
-            "tags" to sanitizeTags(tags),
+            "starred" to starred,
             "updatedAt" to FieldValue.serverTimestamp(),
           )
         )
@@ -539,13 +576,15 @@ class CallSyncRepository(
       val existingChunkIds =
         try {
           recRef.collection("audio_chunks").get(Source.SERVER).await().documents.map { it.id }.toSet()
-        } catch (_: Exception) {
+        } catch (listErr: Exception) {
+          Log.w("CallSyncRepository", "Could not list existing audio chunks for $recordingId: ${listErr.message}")
           emptySet()
         }
       val actualTotal = chunks.size.coerceAtMost(maxChunks)
       for (idx in 0 until actualTotal) {
         val chunkDocId = "chunk_$idx"
         if (chunkDocId in existingChunkIds) continue
+        val chunkRef = recRef.collection("audio_chunks").document(chunkDocId)
         val chunkPayload =
           mapOf(
             "userId" to uid,
@@ -556,7 +595,22 @@ class CallSyncRepository(
             "mimeType" to cleanMime,
             "createdAt" to FieldValue.serverTimestamp(),
           )
-        recRef.collection("audio_chunks").document(chunkDocId).set(chunkPayload).await()
+        try {
+          chunkRef.set(chunkPayload).await()
+        } catch (chunkErr: Exception) {
+          // Because firestore.rules sets `allow update: if false;` on audio_chunks, a retry after
+          // a dropped ACK triggers PERMISSION_DENIED when the chunk already exists on the server.
+          val alreadyExistsOnServer =
+            try {
+              chunkRef.get(Source.SERVER).await().exists()
+            } catch (_: Exception) {
+              false
+            }
+          if (!alreadyExistsOnServer) {
+            throw chunkErr
+          }
+          Log.i("CallSyncRepository", "Chunk $chunkDocId for $recordingId already exists on server; continuing")
+        }
       }
 
       val updatePayload =
