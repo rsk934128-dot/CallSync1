@@ -52,6 +52,7 @@ import androidx.compose.material.icons.rounded.Mic
 import androidx.compose.material.icons.rounded.Pause
 import androidx.compose.material.icons.rounded.Phone
 import androidx.compose.material.icons.rounded.PlayArrow
+import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material.icons.rounded.Replay10
 import androidx.compose.material.icons.rounded.Share
 import androidx.compose.material.icons.rounded.Smartphone
@@ -451,27 +452,96 @@ fun RecordingItemCard(
         }
       }
 
-      // Device & cloud playability chips
+      // Device & Dual-Destination Sync Status Chips (Firestore + Website)
       FlowRow(
         horizontalArrangement = Arrangement.spacedBy(8.dp),
         verticalArrangement = Arrangement.spacedBy(6.dp),
       ) {
+        val fsFailed = !hasWebAudio && status == UploadStatus.FAILED
         Surface(
-          color = if (hasWebAudio) EmeraldContainer.copy(alpha = 0.55f) else AmberContainer.copy(alpha = 0.55f),
+          color =
+            when {
+              hasWebAudio -> EmeraldContainer.copy(alpha = 0.55f)
+              fsFailed -> CoralContainer.copy(alpha = 0.65f)
+              else -> AmberContainer.copy(alpha = 0.55f)
+            },
           shape = RoundedCornerShape(50),
+          modifier = Modifier.testTag("firestore_chip_${recording.id}"),
         ) {
-          Text(
-            text =
-              when {
-                !isFromCurrentDevice && hasWebAudio -> "ক্লাউড ভল্ট থেকে প্লেযোগ্য"
-                !isFromCurrentDevice -> "অন্য ডিভাইস • সিঙ্ক অপেক্ষমাণ"
-                hasWebAudio -> "ভল্ট + ওয়েবে প্লেযোগ্য"
-                else -> "লোকাল ভল্ট • সিঙ্ক অপেক্ষমাণ"
-              },
-            style = MaterialTheme.typography.labelSmall,
-            color = if (hasWebAudio) EmeraldBright else AmberWarning,
+          Row(
             modifier = Modifier.padding(horizontal = 9.dp, vertical = 3.dp),
-          )
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(4.dp),
+          ) {
+            Icon(
+              imageVector =
+                when {
+                  hasWebAudio -> Icons.Rounded.CloudDone
+                  fsFailed -> Icons.Rounded.ErrorOutline
+                  else -> Icons.Rounded.CloudUpload
+                },
+              contentDescription = null,
+              tint =
+                when {
+                  hasWebAudio -> EmeraldBright
+                  fsFailed -> CoralError
+                  else -> AmberWarning
+                },
+              modifier = Modifier.size(12.dp),
+            )
+            Text(
+              text =
+                when {
+                  !isFromCurrentDevice && hasWebAudio -> "Firestore ✓ • প্লেযোগ্য"
+                  !isFromCurrentDevice && fsFailed -> "Firestore ব্যর্থ"
+                  !isFromCurrentDevice -> "অন্য ডিভাইস • সিঙ্ক বাকি"
+                  hasWebAudio -> "Firestore ✓"
+                  fsFailed -> "Firestore ব্যর্থ"
+                  else -> "Firestore বাকি"
+                },
+              style = MaterialTheme.typography.labelSmall,
+              color =
+                when {
+                  hasWebAudio -> EmeraldBright
+                  fsFailed -> CoralError
+                  else -> AmberWarning
+                },
+            )
+          }
+        }
+
+        if (recording.webhookEndpoint.isNotBlank()) {
+          val webOk = recording.httpResponseCode in 200..299
+          val webFailed = status == UploadStatus.FAILED && !webOk
+          Surface(
+            color =
+              when {
+                webOk -> CyanContainer.copy(alpha = 0.65f)
+                webFailed -> CoralContainer.copy(alpha = 0.65f)
+                else -> AmberContainer.copy(alpha = 0.55f)
+              },
+            shape = RoundedCornerShape(50),
+            modifier = Modifier.testTag("website_chip_${recording.id}"),
+          ) {
+            Text(
+              text =
+                when {
+                  webOk -> "ওয়েবসাইট ✓"
+                  webFailed ->
+                    if (recording.httpResponseCode > 0) "ওয়েবসাইট HTTP ${recording.httpResponseCode}"
+                    else "ওয়েবসাইট ব্যর্থ"
+                  else -> "ওয়েবসাইট বাকি"
+                },
+              style = MaterialTheme.typography.labelSmall,
+              color =
+                when {
+                  webOk -> CyanSecondary
+                  webFailed -> CoralError
+                  else -> AmberWarning
+                },
+              modifier = Modifier.padding(horizontal = 9.dp, vertical = 3.dp),
+            )
+          }
         }
 
         if (deviceLabel.isNotBlank()) {
@@ -739,21 +809,44 @@ fun RecordingItemCard(
       }
 
       if (recording.serverResponse.isNotBlank()) {
+        val isFailedResponse = status == UploadStatus.FAILED
         Surface(
-          color = MidnightNavy.copy(alpha = 0.6f),
+          color = if (isFailedResponse) CoralContainer.copy(alpha = 0.55f) else MidnightNavy.copy(alpha = 0.6f),
           shape = MaterialTheme.shapes.small,
-          modifier = Modifier.fillMaxWidth(),
+          modifier =
+            Modifier.fillMaxWidth()
+              .then(
+                if (isFailedResponse) {
+                  Modifier.border(1.dp, CoralError.copy(alpha = 0.45f), MaterialTheme.shapes.small)
+                } else {
+                  Modifier
+                }
+              ),
         ) {
-          Text(
-            text =
-              if (recording.httpResponseCode > 0) "HTTP ${recording.httpResponseCode}: ${recording.serverResponse}"
-              else recording.serverResponse,
-            style = MaterialTheme.typography.labelSmall,
-            color = MaterialTheme.colorScheme.onSurfaceVariant,
-            maxLines = 2,
-            overflow = TextOverflow.Ellipsis,
+          Row(
             modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
-          )
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(6.dp),
+          ) {
+            if (isFailedResponse) {
+              Icon(
+                imageVector = Icons.Rounded.ErrorOutline,
+                contentDescription = null,
+                tint = CoralError,
+                modifier = Modifier.size(14.dp),
+              )
+            }
+            Text(
+              text =
+                if (recording.httpResponseCode > 0) "HTTP ${recording.httpResponseCode}: ${recording.serverResponse}"
+                else recording.serverResponse,
+              style = MaterialTheme.typography.labelSmall,
+              color = if (isFailedResponse) CoralError else MaterialTheme.colorScheme.onSurfaceVariant,
+              maxLines = 2,
+              overflow = TextOverflow.Ellipsis,
+              modifier = Modifier.weight(1f),
+            )
+          }
         }
       }
 
@@ -792,6 +885,7 @@ fun RecordingItemCard(
           }
 
           val needsCloudSync = recording.audioUrl.isBlank() && recording.audioChunkCount == 0L
+          val isFailedUpload = status == UploadStatus.FAILED
           Button(
             onClick = onUpload,
             enabled = !isUploading,
@@ -799,8 +893,8 @@ fun RecordingItemCard(
             shape = RoundedCornerShape(12.dp),
             colors =
               ButtonDefaults.buttonColors(
-                containerColor = SlateElevated,
-                contentColor = MaterialTheme.colorScheme.onSurface,
+                containerColor = if (isFailedUpload) CoralError else SlateElevated,
+                contentColor = if (isFailedUpload) MaterialTheme.colorScheme.onError else MaterialTheme.colorScheme.onSurface,
               ),
             contentPadding = PaddingValues(horizontal = 12.dp, vertical = 8.dp),
           ) {
@@ -812,9 +906,9 @@ fun RecordingItemCard(
               )
             } else {
               Icon(
-                imageVector = Icons.Rounded.CloudUpload,
-                contentDescription = "ওয়েবসাইটে পাঠান",
-                tint = CyanSecondary,
+                imageVector = if (isFailedUpload) Icons.Rounded.Refresh else Icons.Rounded.CloudUpload,
+                contentDescription = if (isFailedUpload) "আবার চেষ্টা করুন" else "ওয়েবসাইটে পাঠান",
+                tint = if (isFailedUpload) MaterialTheme.colorScheme.onError else CyanSecondary,
                 modifier = Modifier.size(18.dp),
               )
             }
@@ -822,10 +916,12 @@ fun RecordingItemCard(
             Text(
               text =
                 when {
+                  isFailedUpload -> "রিট্রাই"
                   needsCloudSync -> "সিঙ্ক"
                   status == UploadStatus.UPLOADED -> "আবার"
                   else -> "আপলোড"
                 },
+              fontWeight = if (isFailedUpload) FontWeight.Bold else FontWeight.Medium,
               maxLines = 1,
             )
           }

@@ -1081,6 +1081,35 @@ class CallSyncViewModel(
     }
   }
 
+  fun retryFailedUploads(recordings: List<CallRecording>) {
+    if (!PendingCloudUploadManager.isNetworkAvailable(appContext)) {
+      _actionMessage.value = "ইন্টারনেট নেই — Wi-Fi বা মোবাইল ডাটা চালু হলে আবার চেষ্টা করুন"
+      return
+    }
+    viewModelScope.launch {
+      val hasQueue = PendingCloudUploadManager.hasPendingItems(appContext)
+      var flushedCount = 0
+      if (hasQueue) {
+        flushedCount = PendingCloudUploadManager.flushPendingUploads(appContext, forceRetry = true)
+      }
+      val failedRemote =
+        recordings.filter {
+          !PendingCloudUploadManager.isRecordingQueued(it.id) &&
+            UploadStatus.safeValueOf(it.uploadStatus) == UploadStatus.FAILED
+        }
+      if (failedRemote.isNotEmpty()) {
+        uploadAllPending(failedRemote)
+      } else if (flushedCount > 0) {
+        _actionMessage.value = "${flushedCount}টি ব্যর্থ রেকর্ডিং পুনরায় সিঙ্ক হয়েছে ✓"
+      } else {
+        val lastErr = PendingCloudUploadManager.lastErrorFlow.value
+        _actionMessage.value =
+          if (!lastErr.isNullOrBlank()) lastErr
+          else "পুনরায় চেষ্টা করার মতো কোনো ব্যর্থ আপলোড নেই ✓"
+      }
+    }
+  }
+
   fun uploadRecordingToWebsite(recording: CallRecording) {
     val targetUrl = prefsStore.webhookUrl.trim()
     if (recording.id.isBlank()) return

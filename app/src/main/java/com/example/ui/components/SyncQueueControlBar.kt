@@ -61,6 +61,9 @@ import com.example.ui.theme.SlateElevated
 @Composable
 fun SyncQueueControlBar(
   pendingCount: Int,
+  failedCount: Int = 0,
+  firestoreSyncedCount: Int = 0,
+  webhookConfigured: Boolean = false,
   queuedCount: Int,
   flushProgress: FlushProgress?,
   lastSyncError: String?,
@@ -69,6 +72,7 @@ fun SyncQueueControlBar(
   downloadAllProgress: Pair<Int, Int>?,
   cloudDownloadableCount: Int,
   totalRecordingsCount: Int,
+  onRetryFailed: () -> Unit = {},
   onRetryAllPending: () -> Unit,
   onExportCsvReport: () -> Unit,
   onDownloadAllRecent: () -> Unit,
@@ -76,7 +80,7 @@ fun SyncQueueControlBar(
 ) {
   val isFlushing = flushProgress != null
   val showQueueSection =
-    pendingCount > 0 || queuedCount > 0 || isFlushing || !lastSyncError.isNullOrBlank() || !isOnline
+    pendingCount > 0 || failedCount > 0 || queuedCount > 0 || isFlushing || !lastSyncError.isNullOrBlank() || !isOnline
   val isDownloadingAll = downloadAllProgress != null
 
   Surface(
@@ -89,7 +93,7 @@ fun SyncQueueControlBar(
           width = 1.dp,
           color =
             when {
-              !lastSyncError.isNullOrBlank() -> CoralError.copy(alpha = 0.55f)
+              failedCount > 0 || !lastSyncError.isNullOrBlank() -> CoralError.copy(alpha = 0.55f)
               isFlushing -> CyanSecondary.copy(alpha = 0.6f)
               pendingCount > 0 || queuedCount > 0 -> AmberWarning.copy(alpha = 0.45f)
               else -> SlateBorder
@@ -102,6 +106,59 @@ fun SyncQueueControlBar(
       modifier = Modifier.fillMaxWidth().padding(12.dp),
       verticalArrangement = Arrangement.spacedBy(10.dp),
     ) {
+      // Compact Dual Destination Sync Status Chips (always visible)
+      Row(
+        modifier = Modifier.fillMaxWidth(),
+        horizontalArrangement = Arrangement.spacedBy(6.dp),
+        verticalAlignment = Alignment.CenterVertically,
+      ) {
+        Surface(
+          color = if (failedCount > 0) CoralContainer.copy(alpha = 0.65f) else EmeraldContainer.copy(alpha = 0.55f),
+          shape = RoundedCornerShape(50),
+          modifier = Modifier.weight(1f),
+        ) {
+          Text(
+            text =
+              if (failedCount > 0) "● Firestore • $failedCount ব্যর্থ"
+              else "● Firestore • $firestoreSyncedCount সিঙ্কড",
+            style = MaterialTheme.typography.labelSmall,
+            color = if (failedCount > 0) CoralError else EmeraldBright,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+            modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp),
+          )
+        }
+        Surface(
+          color =
+            when {
+              !webhookConfigured -> SlateElevated.copy(alpha = 0.7f)
+              failedCount > 0 -> CoralContainer.copy(alpha = 0.65f)
+              else -> CyanContainer.copy(alpha = 0.65f)
+            },
+          shape = RoundedCornerShape(50),
+          modifier = Modifier.weight(1f),
+        ) {
+          Text(
+            text =
+              when {
+                !webhookConfigured -> "○ ওয়েবসাইট • সেট নেই"
+                failedCount > 0 -> "● ওয়েবসাইট • রিট্রাই প্রয়োজন"
+                else -> "● ওয়েবসাইট • সংযুক্ত ✓"
+              },
+            style = MaterialTheme.typography.labelSmall,
+            color =
+              when {
+                !webhookConfigured -> MaterialTheme.colorScheme.onSurfaceVariant
+                failedCount > 0 -> CoralError
+                else -> CyanSecondary
+              },
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+            modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp),
+          )
+        }
+      }
+
       AnimatedVisibility(
         visible = showQueueSection,
         enter = fadeIn() + expandVertically(),
@@ -189,17 +246,19 @@ fun SyncQueueControlBar(
               }
             }
 
-            if (pendingCount > 0 || queuedCount > 0 || !lastSyncError.isNullOrBlank()) {
+            if (failedCount > 0 || pendingCount > 0 || queuedCount > 0 || !lastSyncError.isNullOrBlank()) {
               Spacer(modifier = Modifier.width(8.dp))
+              val retryFailedOnly = failedCount > 0
               Button(
-                onClick = onRetryAllPending,
+                onClick = if (retryFailedOnly) onRetryFailed else onRetryAllPending,
                 enabled = !isFlushing,
                 modifier =
-                  Modifier.minimumInteractiveComponentSize().testTag("retry_all_pending_button"),
+                  Modifier.minimumInteractiveComponentSize()
+                    .testTag(if (retryFailedOnly) "retry_failed_uploads_button" else "retry_all_pending_button"),
                 colors =
                   ButtonDefaults.buttonColors(
-                    containerColor = EmeraldPrimary,
-                    contentColor = MidnightNavy,
+                    containerColor = if (retryFailedOnly) CoralError else EmeraldPrimary,
+                    contentColor = if (retryFailedOnly) MaterialTheme.colorScheme.onError else MidnightNavy,
                     disabledContainerColor = SlateElevated,
                     disabledContentColor = MaterialTheme.colorScheme.onSurfaceVariant,
                   ),
@@ -220,7 +279,12 @@ fun SyncQueueControlBar(
                 }
                 Spacer(modifier = Modifier.width(5.dp))
                 Text(
-                  text = if (isFlushing) "চলছে..." else "সবগুলো রিট্রাই করুন",
+                  text =
+                    when {
+                      isFlushing -> "চলছে..."
+                      retryFailedOnly -> "ব্যর্থ রিট্রাই ($failedCount)"
+                      else -> "সবগুলো রিট্রাই করুন"
+                    },
                   style = MaterialTheme.typography.labelMedium,
                   fontWeight = FontWeight.Bold,
                   maxLines = 1,

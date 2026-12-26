@@ -88,6 +88,7 @@ import com.example.model.CallRecording
 import com.example.model.RegisteredDevice
 import com.example.model.UploadStatus
 import com.example.model.effectiveDisplayStatus
+import com.example.model.hasCloudAudio
 import com.example.model.isCloudStorageUploaded
 import com.example.recording.FlushProgress
 import com.example.recording.HiddenVaultStorage
@@ -149,12 +150,15 @@ fun RecordingsLibraryScreen(
   flushProgress: FlushProgress? = null,
   lastSyncError: String? = null,
   isOnline: Boolean = true,
+  webhookConfigured: Boolean = false,
   isExportingCsv: Boolean = false,
   downloadAllProgress: Pair<Int, Int>? = null,
   devices: List<RegisteredDevice> = emptyList(),
   currentDeviceId: String = "",
   requestedDeviceFilter: String? = null,
   onConsumeRequestedDeviceFilter: () -> Unit = {},
+  requestedFailedFilter: Boolean = false,
+  onConsumeRequestedFailedFilter: () -> Unit = {},
   savedSearches: List<String> = emptyList(),
   savedFilterTags: List<String> = emptyList(),
   onSaveSearchQuery: (String) -> Unit = {},
@@ -179,6 +183,7 @@ fun RecordingsLibraryScreen(
   onToggleSpeechBoost: () -> Unit = {},
   onUploadOne: (CallRecording) -> Unit,
   onUploadAllPending: (List<CallRecording>) -> Unit,
+  onRetryFailed: (List<CallRecording>) -> Unit = onUploadAllPending,
   onRetryAllPending: (List<CallRecording>) -> Unit = onUploadAllPending,
   onExportCsvReport: (recordings: List<CallRecording>, resolver: (CallRecording) -> String) -> Unit = { _, _ -> },
   onDownloadAllRecent: (List<CallRecording>) -> Unit = {},
@@ -208,6 +213,13 @@ fun RecordingsLibraryScreen(
       selectedDeviceFilter = requestedDeviceFilter
       showAdvancedDrawer = true
       onConsumeRequestedDeviceFilter()
+    }
+  }
+
+  LaunchedEffect(requestedFailedFilter) {
+    if (requestedFailedFilter) {
+      selectedFilter = RecordingFilter.FAILED
+      onConsumeRequestedFailedFilter()
     }
   }
 
@@ -409,6 +421,14 @@ fun RecordingsLibraryScreen(
             st == UploadStatus.PENDING || st == UploadStatus.FAILED
           }
         }
+      val failedCount =
+        remember(allRecordings) {
+          allRecordings.count { it.effectiveDisplayStatus() == UploadStatus.FAILED }
+        }
+      val firestoreSyncedCount =
+        remember(allRecordings) {
+          allRecordings.count { it.hasCloudAudio() }
+        }
       val syncedCount =
         remember(allRecordings) {
           allRecordings.count {
@@ -528,6 +548,9 @@ fun RecordingsLibraryScreen(
         item(key = "sync_queue_control_bar") {
           SyncQueueControlBar(
             pendingCount = pendingCount,
+            failedCount = failedCount,
+            firestoreSyncedCount = firestoreSyncedCount,
+            webhookConfigured = webhookConfigured,
             queuedCount = queuedUploadCount,
             flushProgress = flushProgress,
             lastSyncError = lastSyncError,
@@ -536,6 +559,7 @@ fun RecordingsLibraryScreen(
             downloadAllProgress = downloadAllProgress,
             cloudDownloadableCount = cloudDownloadableCount,
             totalRecordingsCount = allRecordings.size,
+            onRetryFailed = { onRetryFailed(allRecordings) },
             onRetryAllPending = { onRetryAllPending(allRecordings) },
             onExportCsvReport = {
               onExportCsvReport(filtered.ifEmpty { allRecordings }, resolveDeviceLabel)

@@ -301,6 +301,7 @@ fun AuthenticatedCallSyncShell(
   val currentDeviceRecord = devicesList.firstOrNull { it.deviceId == vm.currentDeviceId }
   val autoRecordEnabled = currentDeviceRecord?.autoRecordEnabled ?: prefsStore.autoRecordCalls
   var requestedDeviceFilter by remember { mutableStateOf<String?>(null) }
+  var requestedFailedFilter by remember { mutableStateOf(false) }
 
   val roleManager =
     remember(context) {
@@ -682,6 +683,16 @@ fun AuthenticatedCallSyncShell(
                 onSelectMinRecordingDuration = { vm.setMinRecordingDurationSeconds(it) },
                 cloudStorageQuotaMb = cloudStorageQuotaMb,
                 onCycleCloudStorageQuotaMb = { vm.cycleCloudStorageQuotaMb() },
+                queuedUploadCount = queuedUploadCount,
+                flushProgress = flushProgress,
+                lastSyncError = lastSyncError,
+                isOnline = isOnline,
+                onRetryFailedUploads = { vm.retryFailedUploads(recordingsList) },
+                onRetryAllPending = { vm.retryAllPendingUploads(recordingsList) },
+                onOpenFailedRecordings = {
+                  requestedFailedFilter = true
+                  navigateToTab(AppDestination.RECORDINGS)
+                },
                 onRenameDevice = { id, newName -> vm.renameDevice(id, newName) },
                 onRemoveDevice = { id -> vm.removeDevice(id) },
                 onToggleDeviceAutoRecord = { id, enabled -> vm.toggleDeviceAutoRecord(id, enabled) },
@@ -720,12 +731,15 @@ fun AuthenticatedCallSyncShell(
                 flushProgress = flushProgress,
                 lastSyncError = lastSyncError,
                 isOnline = isOnline,
+                webhookConfigured = !userConfig?.webhookUrl.isNullOrBlank(),
                 isExportingCsv = isExportingCsv,
                 downloadAllProgress = downloadAllProgress,
                 devices = devicesList,
                 currentDeviceId = vm.currentDeviceId,
                 requestedDeviceFilter = requestedDeviceFilter,
                 onConsumeRequestedDeviceFilter = { requestedDeviceFilter = null },
+                requestedFailedFilter = requestedFailedFilter,
+                onConsumeRequestedFailedFilter = { requestedFailedFilter = false },
                 savedSearches = savedSearches,
                 savedFilterTags = savedFilterTags,
                 onSaveSearchQuery = { vm.saveSearchQuery(it) },
@@ -750,6 +764,7 @@ fun AuthenticatedCallSyncShell(
                 onToggleSpeechBoost = { vm.toggleSpeechBoost() },
                 onUploadOne = { vm.uploadRecordingToWebsite(it) },
                 onUploadAllPending = { vm.uploadAllPending(it) },
+                onRetryFailed = { vm.retryFailedUploads(it) },
                 onRetryAllPending = { vm.retryAllPendingUploads(it) },
                 onExportCsvReport = { recs, resolver ->
                   vm.exportCsvReport(context, recs, resolver)

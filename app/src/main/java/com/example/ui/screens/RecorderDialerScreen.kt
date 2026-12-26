@@ -94,6 +94,7 @@ import com.example.model.RegisteredDevice
 import com.example.model.UploadStatus
 import com.example.model.UserConfig
 import com.example.model.effectiveDisplayStatus
+import com.example.recording.FlushProgress
 import com.example.recording.LiveRecorderState
 import com.example.shizuku.ShizukuUiState
 import com.example.ui.DeviceFolderUiState
@@ -104,6 +105,7 @@ import com.example.ui.components.CloudStorageUsageCard
 import com.example.ui.components.DeviceCallFolderCard
 import com.example.ui.components.PermissionSetupGuideDialog
 import com.example.ui.components.SmartRecordingRulesCard
+import com.example.ui.components.SyncHealthStatusCard
 import com.example.ui.security.AppLockSettingsCard
 import com.example.ui.theme.AmberContainer
 import com.example.ui.theme.AmberWarning
@@ -166,6 +168,13 @@ fun RecorderDialerScreen(
   onSelectMinRecordingDuration: (Int) -> Unit = {},
   cloudStorageQuotaMb: Int = 500,
   onCycleCloudStorageQuotaMb: () -> Unit = {},
+  queuedUploadCount: Int = 0,
+  flushProgress: FlushProgress? = null,
+  lastSyncError: String? = null,
+  isOnline: Boolean = true,
+  onRetryFailedUploads: () -> Unit = {},
+  onRetryAllPending: () -> Unit = {},
+  onOpenFailedRecordings: () -> Unit = {},
   onRenameDevice: (deviceId: String, newName: String) -> Unit = { _, _ -> },
   onRemoveDevice: (deviceId: String) -> Unit = {},
   onToggleDeviceAutoRecord: (deviceId: String, enabled: Boolean) -> Unit = { _, _ -> },
@@ -308,6 +317,22 @@ fun RecorderDialerScreen(
           }
         }
       }
+    }
+
+    // 1.2 Live Sync Status Indicator & Manual Retry (Firestore + Website)
+    item(key = "dashboard_sync_health_status") {
+      SyncHealthStatusCard(
+        recordings = recordings,
+        webhookConfigured = webhookConfigured,
+        queuedCount = queuedUploadCount,
+        flushProgress = flushProgress,
+        lastSyncError = lastSyncError,
+        isOnline = isOnline,
+        onRetryFailed = onRetryFailedUploads,
+        onRetryAllPending = onRetryAllPending,
+        onViewFailed = onOpenFailedRecordings,
+        onOpenWebhookSetup = onOpenWebhookTab,
+      )
     }
 
     // 1.5 Cross-Device Cloud Storage Usage Meter
