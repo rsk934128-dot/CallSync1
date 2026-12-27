@@ -9,6 +9,11 @@ class BootReceiver : BroadcastReceiver() {
   override fun onReceive(context: Context, intent: Intent) {
     val action = intent.action ?: return
     if (SUPPORTED_ACTIONS.contains(action)) {
+      PendingUploadSyncScheduler.ensurePeriodicSync(context)
+      StorageCleanupScheduler.syncSchedule(context)
+      if (PendingCloudUploadManager.hasPendingItems(context)) {
+        PendingUploadSyncScheduler.enqueueImmediateSync(context)
+      }
       try {
         CallMonitorService.start(context)
       } catch (e: Exception) {

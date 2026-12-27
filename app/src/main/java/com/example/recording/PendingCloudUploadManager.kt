@@ -9,6 +9,7 @@ import com.example.data.AppCheckInitializer
 import com.example.data.CallSyncRepository
 import com.example.data.LocalPrefsStore
 import com.example.data.WebsiteWebhookUploader
+import com.example.data.describeFirestoreErrorBn
 import com.example.model.CallDirection
 import com.example.model.CallRecording
 import com.example.model.UploadStatus
@@ -18,10 +19,13 @@ import com.google.firebase.auth.auth
 import java.io.File
 import java.nio.charset.StandardCharsets
 import java.util.UUID
+import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
@@ -146,9 +150,11 @@ object PendingCloudUploadManager {
   private const val MISSING_FILE_GRACE_MS = 30_000L
   private const val BASE_RETRY_BACKOFF_MS = 15_000L
   private const val MAX_RETRY_BACKOFF_MS = 5 * 60_000L
+  private const val MAX_POISON_RETRY_BACKOFF_MS = 15 * 60_000L
 
   private val queueMutex = Mutex()
   private val flushMutex = Mutex()
+  private val appFlushScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
   private var cacheLoaded = false
   private val queueItems = mutableListOf<PendingCloudUploadItem>()
   @Volatile private var queuedRecordingIds: Set<String> = emptySet()
@@ -170,6 +176,29 @@ object PendingCloudUploadManager {
 
   private val _lastErrorFlow = MutableStateFlow<String?>(null)
   val lastErrorFlow: StateFlow<String?> = _lastErrorFlow.asStateFlow()
+
+  private val _lastSyncedEpochMsFlow = MutableStateFlow(0L)
+  val lastSyncedEpochMsFlow: StateFlow<Long> = _lastSyncedEpochMsFlow.asStateFlow()
+
+  fun recordSuccessfulSync(context: Context, epochMs: Long = System.currentTimeMillis()) {
+    if (epochMs <= 0L) return
+    val prefs = LocalPrefsStore(context.applicationContext)
+    val current = maxOf(_lastSyncedEpochMsFlow.value, prefs.lastSuccessfulSyncEpochMs)
+    if (epochMs > current) {
+      prefs.lastSuccessfulSyncEpochMs = epochMs
+      _lastSyncedEpochMsFlow.value = epochMs
+    } else if (_lastSyncedEpochMsFlow.value < current) {
+      _lastSyncedEpochMsFlow.value = current
+    }
+  }
+
+  fun reportError(message: String?) {
+    _lastErrorFlow.value = message?.trim()?.takeIf { it.isNotEmpty() }
+  }
+
+  fun clearError() {
+    _lastErrorFlow.value = null
+  }
 
   fun isNetworkAvailable(context: Context): Boolean {
     val cm = context.applicationContext.getSystemService(ConnectivityManager::class.java) ?: return false
@@ -196,6 +225,10 @@ object PendingCloudUploadManager {
     queueMutex.withLock {
       ensureLoadedLocked(appCtx)
       syncSnapshotLocked()
+    }
+    val persistedSyncMs = LocalPrefsStore(appCtx).lastSuccessfulSyncEpochMs
+    if (persistedSyncMs > _lastSyncedEpochMsFlow.value) {
+      _lastSyncedEpochMsFlow.value = persistedSyncMs
     }
     isNetworkAvailable(appCtx)
   }
@@ -238,6 +271,8 @@ object PendingCloudUploadManager {
       }
       syncSnapshotLocked()
     }
+    PendingUploadSyncScheduler.enqueueImmediateSync(appCtx)
+    PendingUploadSyncScheduler.ensurePeriodicSync(appCtx)
   }
 
   suspend fun pruneShortQueuedItems(context: Context, minDurationSec: Int): Int {
@@ -267,11 +302,35 @@ object PendingCloudUploadManager {
 
   private fun retryBackoffMs(syncAttempts: Int): Long {
     if (syncAttempts <= 0) return 0L
+    if (syncAttempts >= 6) return MAX_POISON_RETRY_BACKOFF_MS
     val shift = (syncAttempts - 1).coerceIn(0, 5)
     return (BASE_RETRY_BACKOFF_MS * (1L shl shift)).coerceAtMost(MAX_RETRY_BACKOFF_MS)
   }
 
-  suspend fun flushPendingUploads(context: Context, forceRetry: Boolean = false): Int =
+  fun triggerImmediateFlushAsync(
+    context: Context,
+    forceRetry: Boolean = false,
+    prioritizeRecordingId: String? = null,
+  ) {
+    val appCtx = context.applicationContext
+    appFlushScope.launch {
+      try {
+        flushPendingUploads(
+          context = appCtx,
+          forceRetry = forceRetry,
+          prioritizeRecordingId = prioritizeRecordingId,
+        )
+      } catch (e: Exception) {
+        Log.w(TAG, "Background immediate flush interrupted: ${e.message}")
+      }
+    }
+  }
+
+  suspend fun flushPendingUploads(
+    context: Context,
+    forceRetry: Boolean = false,
+    prioritizeRecordingId: String? = null,
+  ): Int =
     withContext(Dispatchers.IO) {
       val appCtx = context.applicationContext
       if (!isNetworkAvailable(appCtx)) {
@@ -310,8 +369,19 @@ object PendingCloudUploadManager {
             if (isBatchFlush) "batch_${UUID.randomUUID().toString().replace("-", "").take(16)}"
             else ""
 
+          // Upload fresh and smallest recordings first so a single stuck/large file
+          // can never block newer real-time calls behind it in the queue.
           val eligibleSnapshot =
-            snapshot.filter { it.ownerUserId.isBlank() || it.ownerUserId == uid }
+            snapshot
+              .filter { it.ownerUserId.isBlank() || it.ownerUserId == uid }
+              .sortedWith(
+                compareByDescending<PendingCloudUploadItem> {
+                  !prioritizeRecordingId.isNullOrBlank() && it.targetRecordingId == prioritizeRecordingId
+                }
+                  .thenBy { it.syncAttempts }
+                  .thenBy { it.fileSizeBytes }
+                  .thenByDescending { it.createdAtEpochMs }
+              )
           val totalEligible = eligibleSnapshot.size
           var processedIndex = 0
           val nowEpochMs = System.currentTimeMillis()
@@ -393,10 +463,14 @@ object PendingCloudUploadManager {
                   )
                 }
               if (createRes == null || createRes.isFailure) {
-                Log.w(TAG, "Offline/transient delay creating record ${item.displayFileName}; backing off")
+                val nextAttempts = item.syncAttempts + 1
+                val rawErr = describeFirestoreErrorBn(createRes?.exceptionOrNull())
+                val friendlyErr = "Firestore রেকর্ড তৈরি ব্যর্থ (চেষ্টা $nextAttempts): $rawErr"
+                Log.w(TAG, "Offline/transient delay creating record ${item.displayFileName}: $friendlyErr")
+                _lastErrorFlow.value = friendlyErr
                 item =
                   item.copy(
-                    syncAttempts = item.syncAttempts + 1,
+                    syncAttempts = nextAttempts,
                     lastAttemptEpochMs = System.currentTimeMillis(),
                   )
                 updateItem(appCtx, item)
@@ -409,8 +483,11 @@ object PendingCloudUploadManager {
             }
 
             if (!item.chunksUploaded) {
+              val chunkSizeBytes = if (localFile.length() <= 25_000_000L) 256_000L else 540_000L
+              val estimatedChunks = ((localFile.length() + chunkSizeBytes - 1L) / chunkSizeBytes).coerceIn(1L, 100L)
+              val adaptiveTimeoutMs = (estimatedChunks * 45_000L).coerceIn(90_000L, 480_000L)
               val chunkRes =
-                withTimeoutOrNull(NETWORK_OP_TIMEOUT_MS * 2) {
+                withTimeoutOrNull(adaptiveTimeoutMs) {
                   repository.syncRecordingAudioChunks(
                     userId = uid,
                     recordingId = item.targetRecordingId,
@@ -422,11 +499,8 @@ object PendingCloudUploadManager {
               if (chunkRes == null || chunkRes.isFailure) {
                 val nextSyncAttempts = item.syncAttempts + 1
                 val rawErr =
-                  when {
-                    chunkRes == null -> "টাইমআউট (ইন্টারনেট ধীর বা ব্যাকগ্রাউন্ড সীমা)"
-                    else -> chunkRes.exceptionOrNull()?.message?.take(140).orEmpty()
-                      .ifBlank { "অজানা ক্লাউড ত্রুটি" }
-                  }
+                  if (chunkRes == null) "টাইমআউট (ইন্টারনেট ধীর বা ব্যাকগ্রাউন্ড সীমা)"
+                  else describeFirestoreErrorBn(chunkRes.exceptionOrNull())
                 val friendlyErr = "অডিও সিঙ্ক ব্যর্থ (চেষ্টা $nextSyncAttempts): $rawErr"
                 Log.w(TAG, "Chunk upload interrupted for ${item.displayFileName}: $friendlyErr")
                 _lastErrorFlow.value = friendlyErr
@@ -454,6 +528,7 @@ object PendingCloudUploadManager {
                 continue
               }
               _lastErrorFlow.value = null
+              recordSuccessfulSync(appCtx)
               item = item.copy(chunksUploaded = true, syncAttempts = 0, lastAttemptEpochMs = 0L)
               updateItem(appCtx, item)
             }
@@ -489,6 +564,9 @@ object PendingCloudUploadManager {
                 val finalStatus =
                   if (outcome.success) UploadStatus.UPLOADED else UploadStatus.FAILED
                 val uploadedAt = if (outcome.success) System.currentTimeMillis() else 0L
+                val statusMsg =
+                  if (outcome.success) outcome.message
+                  else "ওয়েবসাইট ওয়েবহুক ব্যর্থ (Firestore ✓): ${outcome.message}"
                 withTimeoutOrNull(NETWORK_OP_TIMEOUT_MS) {
                   repository.updateRecordingUploadStatus(
                     userId = uid,
@@ -496,7 +574,7 @@ object PendingCloudUploadManager {
                     status = finalStatus,
                     endpoint = targetUrl,
                     httpCode = outcome.httpCode,
-                    serverResponse = outcome.message,
+                    serverResponse = statusMsg,
                     uploadedAtEpochMs = uploadedAt,
                     audioUrl = outcome.blobUrl,
                   )
@@ -523,6 +601,9 @@ object PendingCloudUploadManager {
                   )
                 updateItem(appCtx, item)
               } else {
+                val webhookWarn = "ওয়েবসাইট ওয়েবহুক ব্যর্থ (Firestore ✓, চেষ্টা $nextAttempts): ${outcome.message}"
+                Log.w(TAG, "Webhook attempt $nextAttempts failed for ${item.displayFileName}: ${outcome.message}")
+                _lastErrorFlow.value = webhookWarn
                 item =
                   item.copy(
                     webhookAttempts = nextAttempts,
@@ -553,6 +634,7 @@ object PendingCloudUploadManager {
             if (item.recordCreated && item.chunksUploaded && (!shouldSendWebhook || item.webhookCompleted)) {
               removeItem(appCtx, item.id)
               uploadedNow += 1
+              recordSuccessfulSync(appCtx)
               val viaWebhook = shouldSendWebhook && item.webhookCompleted
               completedForNotif += Triple(item, viaWebhook, deviceName)
             }
@@ -649,6 +731,13 @@ object PendingCloudUploadManager {
           }
 
           val remainingAfterFlush = _pendingCountFlow.value
+          if (uploadedNow > 0 && remainingAfterFlush == 0) {
+            _lastErrorFlow.value = null
+          }
+          if (remainingAfterFlush > 0) {
+            PendingUploadSyncScheduler.enqueueImmediateSync(appCtx)
+            PendingUploadSyncScheduler.ensurePeriodicSync(appCtx)
+          }
           if (uploadedNow > 0) {
             val statusText =
               if (remainingAfterFlush == 0) {

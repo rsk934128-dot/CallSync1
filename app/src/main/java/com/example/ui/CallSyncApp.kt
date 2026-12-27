@@ -202,9 +202,12 @@ fun AuthenticatedCallSyncShell(
   val flushProgress by vm.flushProgress.collectAsStateWithLifecycle()
   val lastSyncError by vm.lastSyncError.collectAsStateWithLifecycle()
   val isOnline by vm.isOnlineFlow.collectAsStateWithLifecycle()
+  val lastSyncedEpochMs by vm.lastSyncedEpochMs.collectAsStateWithLifecycle()
+  val isVerifyingSyncHealth by vm.isVerifyingSyncHealth.collectAsStateWithLifecycle()
   val isExportingCsv by vm.isExportingCsv.collectAsStateWithLifecycle()
   val downloadAllProgress by vm.downloadAllProgress.collectAsStateWithLifecycle()
   val minRecordingDurationSeconds by vm.minRecordingDurationSeconds.collectAsStateWithLifecycle()
+  val skipSilentRecordings by vm.skipSilentRecordings.collectAsStateWithLifecycle()
   val cloudStorageQuotaMb by vm.cloudStorageQuotaMb.collectAsStateWithLifecycle()
 
   val requiredPermissions =
@@ -681,6 +684,8 @@ fun AuthenticatedCallSyncShell(
                 onToggleAutoSpeaker = { vm.toggleAutoSpeakerDuringCall(it) },
                 minRecordingDurationSeconds = minRecordingDurationSeconds,
                 onSelectMinRecordingDuration = { vm.setMinRecordingDurationSeconds(it) },
+                skipSilentRecordings = skipSilentRecordings,
+                onToggleSkipSilentRecordings = { vm.setSkipSilentRecordings(it) },
                 cloudStorageQuotaMb = cloudStorageQuotaMb,
                 onCycleCloudStorageQuotaMb = { vm.cycleCloudStorageQuotaMb() },
                 queuedUploadCount = queuedUploadCount,
@@ -697,6 +702,7 @@ fun AuthenticatedCallSyncShell(
                 onRemoveDevice = { id -> vm.removeDevice(id) },
                 onToggleDeviceAutoRecord = { id, enabled -> vm.toggleDeviceAutoRecord(id, enabled) },
                 onTriggerRemoteDeviceSync = { id -> vm.triggerRemoteDeviceSync(id) },
+                onTriggerAllDevicesSync = { vm.triggerAllDevicesSync() },
                 onOpenDeviceRecordings = { devId ->
                   requestedDeviceFilter = devId
                   navigateToTab(AppDestination.RECORDINGS)
@@ -736,6 +742,11 @@ fun AuthenticatedCallSyncShell(
                 downloadAllProgress = downloadAllProgress,
                 devices = devicesList,
                 currentDeviceId = vm.currentDeviceId,
+                lastSyncedEpochMs = lastSyncedEpochMs,
+                isVerifyingSyncHealth = isVerifyingSyncHealth,
+                onVerifySyncHealthNow = { vm.verifySyncHealthNow() },
+                onPingAllDevices = { vm.triggerAllDevicesSync() },
+                onCopyDeviceId = { id -> vm.notifyDeviceIdCopied(id) },
                 requestedDeviceFilter = requestedDeviceFilter,
                 onConsumeRequestedDeviceFilter = { requestedDeviceFilter = null },
                 requestedFailedFilter = requestedFailedFilter,
@@ -813,6 +824,38 @@ fun AuthenticatedCallSyncShell(
                 onSendTestNotification = { vm.sendTestSyncNotification() },
                 connectedDeviceCount = devicesList.size,
                 onSendBatchTestNotification = { vm.sendTestBatchSyncNotification() },
+                onOpenAccessibilitySettings = {
+                  AppLockController.suppressNextBackgroundLock()
+                  OemPermissionHelper.launchAccessibilitySettings(
+                    context,
+                    accessibilitySettingsLauncher,
+                  )
+                },
+                onOpenAutoLaunchSettings = {
+                  AppLockController.suppressNextBackgroundLock()
+                  OemPermissionHelper.launchAutoLaunchOrBackgroundSettings(
+                    context,
+                    accessibilitySettingsLauncher,
+                  )
+                },
+                storageSummary = storageSummary,
+                autoDeleteAfter30Days = autoDeleteAfter30Days,
+                isCleaningStorage = isCleaningStorage,
+                onToggleAutoDeleteAfter30Days = { vm.toggleAutoDeleteAfter30Days(it) },
+                onRunStorageCleanup = {
+                  vm.runManualStorageCleanup((recordingsState as? UiState.Success)?.data.orEmpty())
+                },
+                isOnline = isOnline,
+                lastSyncedEpochMs = lastSyncedEpochMs,
+                devices = devicesList,
+                currentDeviceId = vm.currentDeviceId,
+                queuedUploadCount = queuedUploadCount,
+                flushProgress = flushProgress,
+                lastSyncError = lastSyncError,
+                isVerifyingSyncHealth = isVerifyingSyncHealth,
+                onVerifySyncHealthNow = { vm.verifySyncHealthNow() },
+                onPingAllDevices = { vm.triggerAllDevicesSync() },
+                onCopyDeviceId = { id -> vm.notifyDeviceIdCopied(id) },
               )
             }
           }

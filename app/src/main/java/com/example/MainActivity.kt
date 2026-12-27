@@ -20,6 +20,9 @@ import com.example.data.AppCheckInitializer
 import com.example.data.LocalPrefsStore
 import com.example.model.CallDirection
 import com.example.recording.CallRecorderService
+import com.example.recording.PendingCloudUploadManager
+import com.example.recording.PendingUploadSyncScheduler
+import com.example.recording.StorageCleanupScheduler
 import com.example.recording.SyncNotificationHelper
 import com.example.ui.AuthenticatedCallSyncShell
 import com.example.ui.auth.AuthScreen
@@ -36,6 +39,11 @@ class MainActivity : ComponentActivity() {
   override fun onCreate(savedInstanceState: Bundle?) {
     super.onCreate(savedInstanceState)
     AppCheckInitializer.configureAppCheck(this, intent)
+    PendingUploadSyncScheduler.ensurePeriodicSync(this)
+    StorageCleanupScheduler.syncSchedule(this)
+    if (PendingCloudUploadManager.hasPendingItems(this)) {
+      PendingUploadSyncScheduler.enqueueImmediateSync(this)
+    }
     enableEdgeToEdge()
     handleAutoStartIntent(intent)
     setContent {

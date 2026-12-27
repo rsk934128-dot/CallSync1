@@ -51,6 +51,9 @@ import com.example.ui.theme.MidnightNavy
 import com.example.ui.theme.MonoFontFamily
 import com.example.ui.theme.SlateBorder
 import com.example.ui.theme.SlateCard
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
 
 @Composable
 fun StorageCleanupControlCard(
@@ -163,7 +166,12 @@ fun StorageCleanupControlCard(
               color = MaterialTheme.colorScheme.onSurface,
             )
             Text(
-              text = "স্টার করা ও আপলোড অপেক্ষমাণ ফাইল কখনো মুছবে না",
+              text =
+                if (autoDeleteEnabled) {
+                  "স্টার করা ও অপেক্ষমাণ ফাইল সুরক্ষিত • দৈনিক ব্যাকগ্রাউন্ডে স্বয়ংক্রিয় চলে"
+                } else {
+                  "বন্ধ — পুরোনো লোকাল ফাইল ফোন থেকে অটো-ডিলিট হবে না"
+                },
               style = MaterialTheme.typography.labelSmall,
               color = MaterialTheme.colorScheme.onSurfaceVariant,
             )
@@ -231,6 +239,25 @@ fun StorageCleanupControlCard(
             color = if (summary.eligibleCount > 0) AmberWarning else MaterialTheme.colorScheme.onSurfaceVariant,
           )
         }
+      }
+
+      if (summary.lastCleanupEpochMs > 0L) {
+        val lastRunText =
+          remember(summary.lastCleanupEpochMs) {
+            SimpleDateFormat("d MMM, HH:mm", Locale.getDefault())
+              .format(Date(summary.lastCleanupEpochMs))
+          }
+        Text(
+          text =
+            if (summary.lastCleanupDeletedCount > 0) {
+              "শেষ ক্লিনআপ: $lastRunText • ${summary.lastCleanupDeletedCount}টি ফাইল (${formatFileSize(summary.lastCleanupFreedBytes)} মুক্ত)"
+            } else {
+              "শেষ ক্লিনআপ: $lastRunText • কোনো পুরোনো ফাইল ছিল না"
+            },
+          style = MaterialTheme.typography.labelSmall,
+          color = EmeraldBright.copy(alpha = 0.85f),
+          modifier = Modifier.testTag("last_storage_cleanup_status"),
+        )
       }
     }
   }

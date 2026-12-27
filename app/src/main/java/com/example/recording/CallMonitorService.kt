@@ -159,6 +159,7 @@ class CallMonitorService : Service() {
     ensureFolderWatcher(shouldWatchFolder, prefs.deviceCallFolderUri)
     ensurePendingQueueRetryLoop()
     ensureHeartbeatLoop()
+    PendingUploadSyncScheduler.ensurePeriodicSync(applicationContext)
     RecorderStateHolder.setMonitorActive(true)
 
     // Initial startup pass: hydrate queue count, check folder once, and flush if online

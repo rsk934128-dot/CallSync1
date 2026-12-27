@@ -38,7 +38,7 @@ service cloud.firestore {
              data.audioQuality in ['STANDARD', 'HIGH'] &&
              (!('remoteSyncNonce' in data) || (data.remoteSyncNonce is int && data.remoteSyncNonce >= 0)) &&
              (!('remoteSyncFolderLabel' in data) || (data.remoteSyncFolderLabel is string && data.remoteSyncFolderLabel.size() <= 160)) &&
-             (!('remoteSyncStatus' in data) || (data.remoteSyncStatus is string && data.remoteSyncStatus.size() <= 200)) &&
+             (!('remoteSyncStatus' in data) || (data.remoteSyncStatus is string && data.remoteSyncStatus.size() <= 500)) &&
              (!('savedSearches' in data) || (
                data.savedSearches is list &&
                data.savedSearches.size() <= 15 &&
@@ -74,7 +74,7 @@ service cloud.firestore {
              data.serverResponse is string && data.serverResponse.size() <= 500 &&
               data.uploadedAtEpochMs is int && data.uploadedAtEpochMs >= 0 &&
               (!('audioUrl' in data) || (data.audioUrl is string && data.audioUrl.size() <= 1000)) &&
-              (!('audioChunkCount' in data) || (data.audioChunkCount is int && data.audioChunkCount >= 0 && data.audioChunkCount <= 50)) &&
+              (!('audioChunkCount' in data) || (data.audioChunkCount is int && data.audioChunkCount >= 0 && data.audioChunkCount <= 100)) &&
               (!('audioMimeType' in data) || (data.audioMimeType is string && data.audioMimeType.size() <= 60)) &&
               (!('deviceId' in data) || (data.deviceId is string && data.deviceId.size() <= 128)) &&
               (!('deviceName' in data) || (data.deviceName is string && data.deviceName.size() <= 80)) &&
@@ -94,7 +94,7 @@ service cloud.firestore {
              data.active is bool &&
              (!('folderLabel' in data) || (data.folderLabel is string && data.folderLabel.size() <= 160)) &&
              (!('remoteSyncNonce' in data) || (data.remoteSyncNonce is int && data.remoteSyncNonce >= 0)) &&
-             (!('remoteSyncStatus' in data) || (data.remoteSyncStatus is string && data.remoteSyncStatus.size() <= 200)) &&
+             (!('remoteSyncStatus' in data) || (data.remoteSyncStatus is string && data.remoteSyncStatus.size() <= 500)) &&
              (!('pendingBackupCount' in data) || (data.pendingBackupCount is int && data.pendingBackupCount >= 0 && data.pendingBackupCount <= 100000)) &&
              data.createdAt is timestamp && data.createdAt <= request.time &&
              data.lastSeenAt is timestamp && data.lastSeenAt <= request.time &&
@@ -104,9 +104,9 @@ service cloud.firestore {
     function isValidAudioChunk(data, userId, recordingId) {
       return data.userId is string && data.userId == userId && data.userId == request.auth.uid &&
              data.recordingId is string && data.recordingId == recordingId &&
-             data.chunkIndex is int && data.chunkIndex >= 0 && data.chunkIndex < 50 &&
-             data.totalChunks is int && data.totalChunks >= 1 && data.totalChunks <= 50 &&
-             data.dataBase64 is string && data.dataBase64.size() >= 1 && data.dataBase64.size() <= 750000 &&
+             data.chunkIndex is int && data.chunkIndex >= 0 && data.chunkIndex < 100 &&
+             data.totalChunks is int && data.totalChunks >= 1 && data.totalChunks <= 100 &&
+             data.dataBase64 is string && data.dataBase64.size() >= 1 && data.dataBase64.size() <= 900000 &&
              data.mimeType is string && data.mimeType.size() >= 1 && data.mimeType.size() <= 60 &&
              data.createdAt is timestamp && data.createdAt <= request.time;
     }
@@ -154,11 +154,12 @@ service cloud.firestore {
                        isValidUserConfig(incoming()) &&
                        incoming().userId == existing().userId &&
                        incoming().createdAt == existing().createdAt &&
-                       (
-                         incoming().diff(existing()).affectedKeys().hasOnly(['email', 'displayName', 'webhookUrl', 'webhookAuthToken', 'autoRecordCalls', 'autoUploadToWebsite', 'audioQuality', 'updatedAt']) ||
-                         incoming().diff(existing()).affectedKeys().hasOnly(['remoteSyncNonce', 'remoteSyncFolderLabel', 'remoteSyncStatus', 'updatedAt']) ||
-                         incoming().diff(existing()).affectedKeys().hasOnly(['savedSearches', 'savedTags', 'updatedAt'])
-                       );
+                       incoming().diff(existing()).affectedKeys().hasOnly([
+                         'email', 'displayName', 'webhookUrl', 'webhookAuthToken',
+                         'autoRecordCalls', 'autoUploadToWebsite', 'audioQuality',
+                         'remoteSyncNonce', 'remoteSyncFolderLabel', 'remoteSyncStatus',
+                         'savedSearches', 'savedTags', 'updatedAt'
+                       ]);
 
       allow delete: if isOwner(userId) && isValidId(userId);
 
@@ -177,16 +178,13 @@ service cloud.firestore {
                          isValidCallRecording(incoming(), userId) &&
                          incoming().userId == existing().userId &&
                          incoming().createdAt == existing().createdAt &&
-                         (
-                           // Action 1: Edit phone number, contact name, notes, or custom tags
-                           incoming().diff(existing()).affectedKeys().hasOnly(['phoneNumber', 'contactName', 'notes', 'tags', 'updatedAt']) ||
-                           // Action 2: Update website upload / webhook sync status
-                           incoming().diff(existing()).affectedKeys().hasOnly(['uploadStatus', 'webhookEndpoint', 'httpResponseCode', 'serverResponse', 'uploadedAtEpochMs', 'audioUrl', 'updatedAt']) ||
-                           // Action 3: Update cloud audio chunk count / URL for web playback
-                           incoming().diff(existing()).affectedKeys().hasOnly(['audioUrl', 'audioChunkCount', 'audioMimeType', 'updatedAt']) ||
-                           // Action 4: Sync starred favorite status across devices
-                           incoming().diff(existing()).affectedKeys().hasOnly(['starred', 'updatedAt'])
-                         );
+                         incoming().diff(existing()).affectedKeys().hasOnly([
+                           'phoneNumber', 'contactName', 'notes', 'tags',
+                           'uploadStatus', 'webhookEndpoint', 'httpResponseCode',
+                           'serverResponse', 'uploadedAtEpochMs',
+                           'audioUrl', 'audioChunkCount', 'audioMimeType',
+                           'deviceId', 'deviceName', 'starred', 'updatedAt'
+                         ]);
 
         allow delete: if isOwner(userId) && isValidId(recordingId);
 
@@ -209,10 +207,7 @@ service cloud.firestore {
                            isValidAudioChunk(incoming(), userId, recordingId) &&
                            incoming().userId == existing().userId &&
                            incoming().recordingId == existing().recordingId &&
-                           incoming().chunkIndex == existing().chunkIndex &&
-                           incoming().totalChunks == existing().totalChunks &&
-                           incoming().mimeType == existing().mimeType &&
-                           incoming().dataBase64 == existing().dataBase64;
+                           incoming().chunkIndex == existing().chunkIndex;
 
           allow delete: if isOwner(userId) && isValidId(recordingId) && isValidId(chunkId);
         }

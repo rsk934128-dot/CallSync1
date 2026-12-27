@@ -102,6 +102,7 @@ import com.example.ui.components.NowPlayingQueueBar
 import com.example.ui.components.RecordingItemCard
 import com.example.ui.components.SavedVaultFiltersBar
 import com.example.ui.components.StorageCleanupControlCard
+import com.example.ui.components.SyncHealthDashboardCard
 import com.example.ui.components.SyncQueueControlBar
 import com.example.ui.components.VaultRangeFilterBar
 import com.example.ui.components.VaultRangeFilterState
@@ -155,6 +156,11 @@ fun RecordingsLibraryScreen(
   downloadAllProgress: Pair<Int, Int>? = null,
   devices: List<RegisteredDevice> = emptyList(),
   currentDeviceId: String = "",
+  lastSyncedEpochMs: Long = 0L,
+  isVerifyingSyncHealth: Boolean = false,
+  onVerifySyncHealthNow: () -> Unit = {},
+  onPingAllDevices: () -> Unit = {},
+  onCopyDeviceId: (String) -> Unit = {},
   requestedDeviceFilter: String? = null,
   onConsumeRequestedDeviceFilter: () -> Unit = {},
   requestedFailedFilter: Boolean = false,
@@ -544,6 +550,24 @@ fun RecordingsLibraryScreen(
           }
         }
 
+        // Real-Time Sync Health Dashboard (collapsible for compact Library view)
+        item(key = "sync_health_dashboard_card") {
+          SyncHealthDashboardCard(
+            isOnline = isOnline,
+            lastSyncedEpochMs = lastSyncedEpochMs,
+            devices = devices,
+            currentDeviceId = currentDeviceId,
+            queuedUploadCount = queuedUploadCount,
+            flushProgress = flushProgress,
+            lastSyncError = lastSyncError,
+            onVerifyAndSyncNow = onVerifySyncHealthNow,
+            onPingAllDevices = onPingAllDevices,
+            onCopyDeviceId = onCopyDeviceId,
+            initiallyExpanded = false,
+            isVerifying = isVerifyingSyncHealth,
+          )
+        }
+
         // Multi-device Sync Queue Controls + One-Tap CSV Export & Download All
         item(key = "sync_queue_control_bar") {
           SyncQueueControlBar(
@@ -713,7 +737,7 @@ fun RecordingsLibraryScreen(
             if (pendingCount > 0) {
               Spacer(modifier = Modifier.width(8.dp))
               Button(
-                onClick = { onUploadAllPending(allRecordings) },
+                onClick = { onRetryAllPending(allRecordings) },
                 modifier = Modifier.minimumInteractiveComponentSize().testTag("upload_all_button"),
                 colors =
                   ButtonDefaults.buttonColors(

@@ -64,9 +64,15 @@ import androidx.compose.ui.unit.dp
 import com.example.BuildConfig
 import com.example.data.GitHubUpdateUiState
 import com.example.model.AudioQuality
+import com.example.model.RegisteredDevice
 import com.example.model.UserConfig
 import com.example.model.WebhookLog
+import com.example.recording.FlushProgress
+import com.example.recording.StorageCleanupSummary
 import com.example.ui.UiState
+import com.example.ui.components.AudioDiagnosticCard
+import com.example.ui.components.StorageCleanupControlCard
+import com.example.ui.components.SyncHealthDashboardCard
 import com.example.ui.security.AppLockSettingsCard
 import com.example.ui.theme.AmberContainer
 import com.example.ui.theme.AmberWarning
@@ -116,6 +122,24 @@ fun WebhookSetupScreen(
   onSendTestNotification: () -> Unit = {},
   connectedDeviceCount: Int = 0,
   onSendBatchTestNotification: () -> Unit = {},
+  onOpenAccessibilitySettings: () -> Unit = {},
+  onOpenAutoLaunchSettings: () -> Unit = {},
+  storageSummary: StorageCleanupSummary = StorageCleanupSummary(),
+  autoDeleteAfter30Days: Boolean = true,
+  isCleaningStorage: Boolean = false,
+  onToggleAutoDeleteAfter30Days: (Boolean) -> Unit = {},
+  onRunStorageCleanup: () -> Unit = {},
+  isOnline: Boolean = true,
+  lastSyncedEpochMs: Long = 0L,
+  devices: List<RegisteredDevice> = emptyList(),
+  currentDeviceId: String = "",
+  queuedUploadCount: Int = 0,
+  flushProgress: FlushProgress? = null,
+  lastSyncError: String? = null,
+  isVerifyingSyncHealth: Boolean = false,
+  onVerifySyncHealthNow: () -> Unit = {},
+  onPingAllDevices: () -> Unit = {},
+  onCopyDeviceId: (String) -> Unit = {},
 ) {
   val clipboardManager = LocalClipboardManager.current
   var webhookUrl by remember { mutableStateOf("") }
@@ -144,6 +168,32 @@ fun WebhookSetupScreen(
     contentPadding = PaddingValues(horizontal = 16.dp, vertical = 14.dp),
     verticalArrangement = Arrangement.spacedBy(16.dp),
   ) {
+    // 0. Dedicated Real-Time Sync Health Dashboard Card
+    item(key = "sync_health_dashboard_card") {
+      SyncHealthDashboardCard(
+        isOnline = isOnline,
+        lastSyncedEpochMs = lastSyncedEpochMs,
+        devices = devices,
+        currentDeviceId = currentDeviceId,
+        queuedUploadCount = queuedUploadCount,
+        flushProgress = flushProgress,
+        lastSyncError = lastSyncError,
+        onVerifyAndSyncNow = onVerifySyncHealthNow,
+        onPingAllDevices = onPingAllDevices,
+        onCopyDeviceId = onCopyDeviceId,
+        initiallyExpanded = true,
+        isVerifying = isVerifyingSyncHealth,
+      )
+    }
+
+    // 0b. One-Tap Audio Source & Microphone Clarity Diagnostic Tool (Tecno / Samsung / Realme)
+    item(key = "audio_diagnostic_settings_card") {
+      AudioDiagnosticCard(
+        onOpenAccessibilitySettings = onOpenAccessibilitySettings,
+        onOpenAutoLaunchSettings = onOpenAutoLaunchSettings,
+      )
+    }
+
     // 1. Website Webhook Configuration Form
     item {
       Card(
@@ -485,6 +535,17 @@ fun WebhookSetupScreen(
           }
         }
       }
+    }
+
+    // 1c. Automatic 30-Day Local Storage Cleanup Rule
+    item {
+      StorageCleanupControlCard(
+        summary = storageSummary,
+        autoDeleteEnabled = autoDeleteAfter30Days,
+        isCleaning = isCleaningStorage,
+        onToggleAutoDelete = onToggleAutoDeleteAfter30Days,
+        onRunCleanupNow = onRunStorageCleanup,
+      )
     }
 
     // 2. Vercel Hosting Guide & Developer Payload Specification Card

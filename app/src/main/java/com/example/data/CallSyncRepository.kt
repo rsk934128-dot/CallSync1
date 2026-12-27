@@ -39,6 +39,8 @@ import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.tasks.await
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeout
+import kotlinx.coroutines.withTimeoutOrNull
 
 class CallSyncRepository(
   private val db: FirebaseFirestore,
@@ -340,8 +342,31 @@ class CallSyncRepository(
       docPath = docRef.path
 
       if (cleanPreferred != null) {
-        val existing = docRef.get(Source.SERVER).await()
-        if (existing.exists()) {
+        val existingServer =
+          try {
+            withTimeoutOrNull(12_000L) {
+              docRef.get(Source.SERVER).await()
+            }
+          } catch (e: CancellationException) {
+            throw e
+          } catch (e: FirebaseFirestoreException) {
+            if (
+              e.code == FirebaseFirestoreException.Code.PERMISSION_DENIED ||
+                e.code == FirebaseFirestoreException.Code.UNAUTHENTICATED
+            ) {
+              throw e
+            }
+            Log.w("CallSyncRepository", "Server existence check failed for $docPath: ${e.message}")
+            null
+          }
+        val existing =
+          existingServer
+            ?: try {
+              docRef.get(Source.CACHE).await()
+            } catch (_: Exception) {
+              null
+            }
+        if (existing != null && existing.exists()) {
           return Result.success(docRef.id)
         }
       }
@@ -370,7 +395,7 @@ class CallSyncRepository(
           "serverResponse" to recording.serverResponse.take(500),
           "uploadedAtEpochMs" to recording.uploadedAtEpochMs.coerceAtLeast(0L),
           "audioUrl" to recording.audioUrl.take(1000),
-          "audioChunkCount" to recording.audioChunkCount.coerceIn(0L, 50L),
+          "audioChunkCount" to recording.audioChunkCount.coerceIn(0L, 100L),
           "audioMimeType" to recording.audioMimeType.ifBlank { "audio/mp4" }.take(60),
           "deviceId" to recording.deviceId.trim().take(128),
           "deviceName" to recording.deviceName.trim().take(80),
@@ -532,26 +557,34 @@ class CallSyncRepository(
       }
 
       val cleanMime = mimeType.trim().ifBlank { "audio/mp4" }.take(60)
-      // 540 KB raw -> ~720 KB Base64 (safely below firestore.rules 750,000 char limit), cutting writes/overhead ~45%.
-      val chunkSize = 540_000
-      val maxChunks = 50
+      // Use 256 KB raw (~342 KB Base64) for <=25 MB files for fast ACKs on slow mobile networks,
+      // and 540 KB raw for larger files to stay safely under firestore.rules maxChunks=100.
+      val maxChunks = 100
+      val chunkSize = if (file.length() <= 25_000_000L) 256_000 else 540_000
       val totalChunks = ((file.length() + chunkSize - 1L) / chunkSize.toLong()).toInt()
       if (totalChunks !in 1..maxChunks) {
         if (blobUrl.isNotBlank()) {
-          db.collection("users")
-            .document(userId)
-            .collection("recordings")
-            .document(recordingId)
-            .update(
-              mapOf(
-                "audioUrl" to blobUrl.trim().take(1000),
-                "audioMimeType" to cleanMime,
-                "updatedAt" to FieldValue.serverTimestamp(),
+          withTimeout(20_000L) {
+            db.collection("users")
+              .document(userId)
+              .collection("recordings")
+              .document(recordingId)
+              .update(
+                mapOf(
+                  "audioUrl" to blobUrl.trim().take(1000),
+                  "audioMimeType" to cleanMime,
+                  "updatedAt" to FieldValue.serverTimestamp(),
+                )
               )
-            )
-            .await()
+              .await()
+          }
+          return Result.success(0)
         }
-        return Result.success(0)
+        return Result.failure(
+          IllegalArgumentException(
+            "অডিও ফাইলটি ৫৪ MB-এর বেশি — Firestore চ্যাঙ্ক সীমা অতিক্রম করেছে (ওয়েবহুক ব্যবহার করুন)"
+          )
+        )
       }
 
       val chunks =
@@ -575,18 +608,42 @@ class CallSyncRepository(
 
       val recRef =
         db.collection("users").document(userId).collection("recordings").document(recordingId)
-      val existingChunkIds =
+      val actualTotal = chunks.size.coerceAtMost(maxChunks)
+      val existingDocs =
         if (skipExistingChunkScan) {
-          emptySet()
+          emptyList()
         } else {
           try {
-            recRef.collection("audio_chunks").get(Source.SERVER).await().documents.map { it.id }.toSet()
+            withTimeoutOrNull(20_000L) {
+              recRef.collection("audio_chunks").get(Source.SERVER).await().documents
+            }.orEmpty()
           } catch (listErr: Exception) {
             Log.w("CallSyncRepository", "Could not list existing audio chunks for $recordingId: ${listErr.message}")
-            emptySet()
+            emptyList()
           }
         }
-      val actualTotal = chunks.size.coerceAtMost(maxChunks)
+
+      // If an older APK left partial chunks with a different chunk count/size, clear them first
+      // so we never mix bytes from two different chunk sizes (and allow clean create under rules).
+      val hasMismatchedChunks =
+        existingDocs.any { doc ->
+          val docTotal = doc.getLong("totalChunks")?.toInt() ?: -1
+          docTotal != actualTotal
+        }
+      val existingChunkIds =
+        if (hasMismatchedChunks) {
+          for (staleDoc in existingDocs) {
+            try {
+              withTimeoutOrNull(15_000L) { staleDoc.reference.delete().await() }
+            } catch (delErr: Exception) {
+              Log.w("CallSyncRepository", "Failed deleting stale chunk ${staleDoc.id}: ${delErr.message}")
+            }
+          }
+          emptySet()
+        } else {
+          existingDocs.map { it.id }.toSet()
+        }
+
       for (idx in 0 until actualTotal) {
         val chunkDocId = "chunk_$idx"
         if (chunkDocId in existingChunkIds) continue
@@ -601,21 +658,37 @@ class CallSyncRepository(
             "mimeType" to cleanMime,
             "createdAt" to FieldValue.serverTimestamp(),
           )
-        try {
-          chunkRef.set(chunkPayload).await()
-        } catch (chunkErr: Exception) {
-          // Because firestore.rules sets `allow update: if false;` on audio_chunks, a retry after
-          // a dropped ACK triggers PERMISSION_DENIED when the chunk already exists on the server.
-          val alreadyExistsOnServer =
-            try {
-              chunkRef.get(Source.SERVER).await().exists()
-            } catch (_: Exception) {
-              false
+        var chunkWritten = false
+        var lastChunkError: Exception? = null
+        for (attempt in 1..2) {
+          try {
+            withTimeout(45_000L) {
+              chunkRef.set(chunkPayload).await()
             }
-          if (!alreadyExistsOnServer) {
-            throw chunkErr
+            chunkWritten = true
+            break
+          } catch (ce: CancellationException) {
+            throw ce
+          } catch (chunkErr: Exception) {
+            lastChunkError = chunkErr
+            val alreadyExistsOnServer =
+              try {
+                withTimeoutOrNull(12_000L) { chunkRef.get(Source.SERVER).await().exists() } ?: false
+              } catch (_: Exception) {
+                false
+              }
+            if (alreadyExistsOnServer) {
+              Log.i("CallSyncRepository", "Chunk $chunkDocId for $recordingId already exists on server; continuing")
+              chunkWritten = true
+              break
+            }
+            if (attempt == 1) {
+              Log.w("CallSyncRepository", "Chunk $chunkDocId timeout/error (attempt 1); retrying: ${chunkErr.message}")
+            }
           }
-          Log.i("CallSyncRepository", "Chunk $chunkDocId for $recordingId already exists on server; continuing")
+        }
+        if (!chunkWritten) {
+          throw (lastChunkError ?: IllegalStateException("টাইমআউট (ইন্টারনেট ধীর বা ব্যাকগ্রাউন্ড সীমা)"))
         }
       }
 
@@ -628,7 +701,30 @@ class CallSyncRepository(
       if (blobUrl.isNotBlank()) {
         updatePayload["audioUrl"] = blobUrl.trim().take(1000)
       }
-      recRef.update(updatePayload).await()
+      var lastUpdateErr: Exception? = null
+      var updatedParent = false
+      for (attempt in 1..2) {
+        try {
+          withTimeout(20_000L) {
+            recRef.update(updatePayload).await()
+          }
+          updatedParent = true
+          break
+        } catch (ce: CancellationException) {
+          throw ce
+        } catch (updateErr: Exception) {
+          lastUpdateErr = updateErr
+          if (attempt == 1) {
+            Log.w(
+              "CallSyncRepository",
+              "Retrying parent audioChunkCount update for $recordingId: ${updateErr.message}",
+            )
+          }
+        }
+      }
+      if (!updatedParent) {
+        throw (lastUpdateErr ?: IllegalStateException("রেকর্ডিং মেটাডেটা আপডেট টাইমআউট"))
+      }
       Result.success(actualTotal)
     } catch (e: CancellationException) {
       throw e
@@ -659,12 +755,24 @@ class CallSyncRepository(
             try {
               val conn =
                 (URL(recording.audioUrl).openConnection() as HttpURLConnection).apply {
-                  connectTimeout = 15_000
-                  readTimeout = 30_000
+                  connectTimeout = 8_000
+                  readTimeout = 15_000
+                  instanceFollowRedirects = true
                 }
+              val code = conn.responseCode
+              val contentType = conn.contentType.orEmpty().lowercase()
+              val isAudioLike =
+                code in 200..299 &&
+                  !contentType.startsWith("text/") &&
+                  !contentType.contains("json")
+              if (!isAudioLike) {
+                conn.disconnect()
+                return@withContext false
+              }
               conn.inputStream.use { input ->
                 FileOutputStream(targetFile).use { out -> input.copyTo(out) }
               }
+              conn.disconnect()
               targetFile.exists() && targetFile.length() > 0L
             } catch (_: Exception) {
               targetFile.delete()
@@ -676,19 +784,44 @@ class CallSyncRepository(
         }
       }
 
-      val chunkDocs =
+      val chunksCol =
         db.collection("users")
           .document(userId)
           .collection("recordings")
           .document(recording.id)
           .collection("audio_chunks")
-          .get()
-          .await()
-          .documents
-          .sortedBy { (it.getLong("chunkIndex") ?: 0L) }
+
+      // Prefer Source.SERVER so another device never gets trapped by an empty cached lookup
+      // right after a recording finishes uploading in real time.
+      val rawDocs =
+        try {
+          withTimeout(30_000L) { chunksCol.get(Source.SERVER).await().documents }
+        } catch (ce: CancellationException) {
+          throw ce
+        } catch (serverErr: Exception) {
+          Log.w("CallSyncRepository", "Server chunk fetch failed for ${recording.id}, trying cache: ${serverErr.message}")
+          chunksCol.get().await().documents
+        }
+
+      val chunkDocs = rawDocs.sortedBy { (it.getLong("chunkIndex") ?: 0L) }
 
       if (chunkDocs.isEmpty()) {
-        return Result.failure(IllegalStateException("ক্লাউডে এই রেকর্ডিংয়ের অডিও পাওয়া যায়নি"))
+        val hint =
+          if (recording.deviceName.isNotBlank()) {
+            "${recording.deviceName} থেকে অডিও এখনো ক্লাউডে আপলোড হয়নি"
+          } else {
+            "ক্লাউডে এই রেকর্ডিংয়ের অডিও এখনো আপলোড হয়নি"
+          }
+        return Result.failure(IllegalStateException(hint))
+      }
+
+      val expectedTotal = chunkDocs.firstNotNullOfOrNull { it.getLong("totalChunks")?.toInt() } ?: chunkDocs.size
+      if (expectedTotal > 0 && chunkDocs.size < expectedTotal) {
+        return Result.failure(
+          IllegalStateException(
+            "অন্য ফোন থেকে অডিও এখনো আপলোড হচ্ছে (${chunkDocs.size}/$expectedTotal) — একটু পর আবার শুনুন"
+          )
+        )
       }
 
       withContext(Dispatchers.IO) {
@@ -706,6 +839,30 @@ class CallSyncRepository(
         targetFile.delete()
         return Result.failure(IllegalStateException("অডিও ফাইল ডিকোড করা যায়নি"))
       }
+
+      // Self-heal missing audioChunkCount on the parent document so all synced devices see it immediately.
+      if (recording.audioChunkCount == 0L) {
+        try {
+          val mimeFromChunk =
+            chunkDocs.firstNotNullOfOrNull { it.getString("mimeType")?.takeIf { m -> m.isNotBlank() } }
+              ?: recording.audioMimeType.ifBlank { "audio/mp4" }
+          withTimeoutOrNull(10_000L) {
+            db.collection("users")
+              .document(userId)
+              .collection("recordings")
+              .document(recording.id)
+              .update(
+                mapOf(
+                  "audioChunkCount" to chunkDocs.size.toLong(),
+                  "audioMimeType" to mimeFromChunk.take(60),
+                  "updatedAt" to FieldValue.serverTimestamp(),
+                )
+              )
+              .await()
+          }
+        } catch (_: Exception) {}
+      }
+
       Result.success(targetFile)
     } catch (e: CancellationException) {
       throw e
@@ -924,7 +1081,10 @@ class CallSyncRepository(
       val cleanOs = osVersion.trim().ifBlank { "Android" }.take(60)
 
       val docRef = db.collection("users").document(userId).collection("devices").document(safeId)
-      val existing = docRef.get().await()
+      val existing =
+        withTimeout(15_000L) {
+          docRef.get().await()
+        }
       if (!existing.exists()) {
         val payload =
           mutableMapOf<String, Any>(
@@ -945,7 +1105,7 @@ class CallSyncRepository(
           payload["pendingBackupCount"] = pendingBackupCount.coerceIn(0L, 100_000L)
         }
         if (remoteSyncStatus != null) payload["remoteSyncStatus"] = remoteSyncStatus.trim().take(200)
-        docRef.set(payload).await()
+        withTimeout(15_000L) { docRef.set(payload).await() }
         Result.success(cleanName)
       } else {
         val remoteName = existing.getString("deviceName")?.trim().orEmpty()
@@ -964,7 +1124,7 @@ class CallSyncRepository(
           updates["pendingBackupCount"] = pendingBackupCount.coerceIn(0L, 100_000L)
         }
         if (remoteSyncStatus != null) updates["remoteSyncStatus"] = remoteSyncStatus.trim().take(200)
-        docRef.update(updates).await()
+        withTimeout(15_000L) { docRef.update(updates).await() }
         Result.success(remoteName.ifBlank { cleanName })
       }
     } catch (e: CancellationException) {
@@ -1029,6 +1189,54 @@ class CallSyncRepository(
         )
         .await()
       Result.success(Unit)
+    } catch (e: CancellationException) {
+      throw e
+    } catch (e: Exception) {
+      handleFirestoreError(e, OperationType.UPDATE, docPath)
+      Result.failure(e)
+    }
+  }
+
+  suspend fun triggerAllDevicesSync(
+    userId: String,
+    deviceIds: List<String>,
+  ): Result<Int> {
+    val docPath = "users/$userId"
+    return try {
+      val uid = requireUserId()
+      check(uid == userId) { "Cross-user write blocked" }
+      val nonce = System.currentTimeMillis()
+      val msg = "সব ফোনে রিমোট সিঙ্ক সিগন্যাল পাঠানো হয়েছে..."
+      db.collection("users")
+        .document(userId)
+        .update(
+          mapOf(
+            "remoteSyncNonce" to nonce,
+            "remoteSyncStatus" to msg,
+            "updatedAt" to FieldValue.serverTimestamp(),
+          )
+        )
+        .await()
+
+      val devicesCol = db.collection("users").document(userId).collection("devices")
+      var notified = 0
+      for (rawId in deviceIds.distinct()) {
+        val safeId = rawId.trim().replace(Regex("[^a-zA-Z0-9_-]"), "_").take(128)
+        if (safeId.isBlank()) continue
+        try {
+          devicesCol.document(safeId)
+            .update(
+              mapOf(
+                "remoteSyncNonce" to nonce,
+                "remoteSyncStatus" to msg,
+                "updatedAt" to FieldValue.serverTimestamp(),
+              )
+            )
+            .await()
+          notified += 1
+        } catch (_: Exception) {}
+      }
+      Result.success(notified)
     } catch (e: CancellationException) {
       throw e
     } catch (e: Exception) {

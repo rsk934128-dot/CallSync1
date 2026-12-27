@@ -95,6 +95,8 @@ import com.example.model.CallDirection
 import com.example.model.CallRecording
 import com.example.model.UploadStatus
 import com.example.model.effectiveDisplayStatus
+import com.example.model.isFirestoreSyncFailed
+import com.example.model.isWebhookFailureOnly
 import com.example.recording.AudioPlaybackManager
 import com.example.ui.screens.formatDurationMmSs
 import com.example.ui.screens.formatFileSize
@@ -457,7 +459,8 @@ fun RecordingItemCard(
         horizontalArrangement = Arrangement.spacedBy(8.dp),
         verticalArrangement = Arrangement.spacedBy(6.dp),
       ) {
-        val fsFailed = !hasWebAudio && status == UploadStatus.FAILED
+        val fsFailed = recording.isFirestoreSyncFailed()
+        val webhookFailedOnly = recording.isWebhookFailureOnly()
         Surface(
           color =
             when {
@@ -510,9 +513,9 @@ fun RecordingItemCard(
           }
         }
 
-        if (recording.webhookEndpoint.isNotBlank()) {
+        if (recording.webhookEndpoint.isNotBlank() || webhookFailedOnly) {
           val webOk = recording.httpResponseCode in 200..299
-          val webFailed = status == UploadStatus.FAILED && !webOk
+          val webFailed = (status == UploadStatus.FAILED && !webOk) || webhookFailedOnly
           Surface(
             color =
               when {

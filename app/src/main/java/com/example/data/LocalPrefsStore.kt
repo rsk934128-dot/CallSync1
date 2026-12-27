@@ -31,6 +31,10 @@ class LocalPrefsStore(context: Context) {
     get() = prefs.getInt(KEY_MIN_RECORDING_DURATION_SEC, 0).coerceIn(0, 120)
     set(value) = prefs.edit().putInt(KEY_MIN_RECORDING_DURATION_SEC, value.coerceIn(0, 120)).apply()
 
+  var skipSilentRecordings: Boolean
+    get() = prefs.getBoolean(KEY_SKIP_SILENT_RECORDINGS, false)
+    set(value) = prefs.edit().putBoolean(KEY_SKIP_SILENT_RECORDINGS, value).apply()
+
   var autoPlayNextRecording: Boolean
     get() = prefs.getBoolean(KEY_AUTO_PLAY_NEXT, true)
     set(value) = prefs.edit().putBoolean(KEY_AUTO_PLAY_NEXT, value).apply()
@@ -195,6 +199,18 @@ class LocalPrefsStore(context: Context) {
     get() = prefs.getLong(KEY_LAST_AUTO_CLEANUP_MS, 0L)
     set(value) = prefs.edit().putLong(KEY_LAST_AUTO_CLEANUP_MS, value).apply()
 
+  var lastAutoCleanupDeletedCount: Int
+    get() = prefs.getInt(KEY_LAST_AUTO_CLEANUP_DELETED_COUNT, 0)
+    set(value) = prefs.edit().putInt(KEY_LAST_AUTO_CLEANUP_DELETED_COUNT, value).apply()
+
+  var lastAutoCleanupFreedBytes: Long
+    get() = prefs.getLong(KEY_LAST_AUTO_CLEANUP_FREED_BYTES, 0L)
+    set(value) = prefs.edit().putLong(KEY_LAST_AUTO_CLEANUP_FREED_BYTES, value).apply()
+
+  var lastSuccessfulSyncEpochMs: Long
+    get() = prefs.getLong(KEY_LAST_SUCCESSFUL_SYNC_MS, 0L)
+    set(value) = prefs.edit().putLong(KEY_LAST_SUCCESSFUL_SYNC_MS, value).apply()
+
   var lastAccessibilityAlertEpochMs: Long
     get() = prefs.getLong(KEY_LAST_ACCESSIBILITY_ALERT_MS, 0L)
     set(value) = prefs.edit().putLong(KEY_LAST_ACCESSIBILITY_ALERT_MS, value).apply()
@@ -256,6 +272,29 @@ class LocalPrefsStore(context: Context) {
       setStarredRecordingIds(userId, next)
     }
     return next
+  }
+
+  fun getProtectedStarredPaths(userId: String): Set<String> {
+    if (userId.isBlank()) return emptySet()
+    val raw = prefs.getString("${KEY_STARRED_PATHS_PREFIX}$userId", null) ?: return emptySet()
+    return try {
+      val arr = JSONArray(raw)
+      buildSet {
+        for (i in 0 until arr.length()) {
+          val path = arr.optString(i, "").trim()
+          if (path.isNotEmpty()) add(path)
+        }
+      }
+    } catch (_: Exception) {
+      emptySet()
+    }
+  }
+
+  fun setProtectedStarredPaths(userId: String, paths: Set<String>) {
+    if (userId.isBlank()) return
+    val arr = JSONArray()
+    paths.map { it.trim() }.filter { it.isNotEmpty() }.distinct().forEach { arr.put(it) }
+    prefs.edit().putString("${KEY_STARRED_PATHS_PREFIX}$userId", arr.toString()).apply()
   }
 
   fun getSavedSearches(userId: String): List<String> {
@@ -515,12 +554,17 @@ class LocalPrefsStore(context: Context) {
     private const val KEY_NOTIFY_WEBSITE_SYNC = "callsync_notify_website_sync"
     private const val KEY_AUTO_DELETE_UNSTARRED_30D = "callsync_auto_delete_unstarred_30d"
     private const val KEY_LAST_AUTO_CLEANUP_MS = "callsync_last_auto_cleanup_ms"
+    private const val KEY_LAST_AUTO_CLEANUP_DELETED_COUNT = "callsync_last_auto_cleanup_deleted_count"
+    private const val KEY_LAST_AUTO_CLEANUP_FREED_BYTES = "callsync_last_auto_cleanup_freed_bytes"
+    private const val KEY_LAST_SUCCESSFUL_SYNC_MS = "callsync_last_successful_sync_ms"
     private const val KEY_LAST_ACCESSIBILITY_ALERT_MS = "callsync_last_accessibility_alert_ms"
     private const val KEY_MIN_RECORDING_DURATION_SEC = "callsync_min_recording_duration_sec"
+    private const val KEY_SKIP_SILENT_RECORDINGS = "callsync_skip_silent_recordings"
     private const val KEY_AUTO_PLAY_NEXT = "callsync_auto_play_next"
     private const val KEY_PLAYBACK_REPEAT_MODE = "callsync_playback_repeat_mode"
     private const val KEY_CLOUD_STORAGE_QUOTA_MB = "callsync_cloud_storage_quota_mb"
     private const val KEY_STARRED_IDS_PREFIX = "callsync_starred_ids_"
+    private const val KEY_STARRED_PATHS_PREFIX = "callsync_starred_paths_"
     private const val KEY_SAVED_SEARCHES_PREFIX = "callsync_saved_searches_"
     private const val KEY_SAVED_TAGS_PREFIX = "callsync_saved_tags_"
     private const val IMPORTED_SIGS_FILE = ".callsync_imported_sigs.txt"

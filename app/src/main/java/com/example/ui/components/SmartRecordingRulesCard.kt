@@ -16,17 +16,21 @@ import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.Check
 import androidx.compose.material.icons.rounded.Timer
+import androidx.compose.material.icons.rounded.VolumeOff
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.FilterChipDefaults
+import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.OutlinedTextFieldDefaults
 import androidx.compose.material3.Surface
+import androidx.compose.material3.Switch
+import androidx.compose.material3.SwitchDefaults
 import androidx.compose.material3.Text
 import androidx.compose.material3.minimumInteractiveComponentSize
 import androidx.compose.runtime.Composable
@@ -58,6 +62,8 @@ private val MIN_DURATION_OPTIONS = listOf(0, 5, 10, 15, 30)
 fun SmartRecordingRulesCard(
   minDurationSeconds: Int,
   onSelectMinDuration: (Int) -> Unit,
+  skipSilentRecordings: Boolean = false,
+  onToggleSkipSilentRecordings: (Boolean) -> Unit = {},
   modifier: Modifier = Modifier,
 ) {
   var customInput by remember(minDurationSeconds) {
@@ -199,6 +205,50 @@ fun SmartRecordingRulesCard(
             fontWeight = FontWeight.Bold,
           )
         }
+      }
+
+      HorizontalDivider(color = SlateBorder.copy(alpha = 0.7f))
+
+      Row(
+        modifier = Modifier.fillMaxWidth(),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(10.dp),
+      ) {
+        Surface(
+          color = if (skipSilentRecordings) EmeraldContainer else SlateElevated,
+          shape = RoundedCornerShape(10.dp),
+          modifier = Modifier.size(36.dp),
+        ) {
+          Icon(
+            imageVector = Icons.Rounded.VolumeOff,
+            contentDescription = null,
+            tint = if (skipSilentRecordings) EmeraldBright else MaterialTheme.colorScheme.onSurfaceVariant,
+            modifier = Modifier.padding(8.dp),
+          )
+        }
+        Column(modifier = Modifier.weight(1f)) {
+          Text(
+            text = "নীরব / OS-মিউট রেকর্ডিং অটো-বাদ",
+            style = MaterialTheme.typography.titleSmall,
+            fontWeight = FontWeight.SemiBold,
+            color = MaterialTheme.colorScheme.onSurface,
+          )
+          Text(
+            text = "Android/VoIP-এ মাইক মিউট থাকলে শূন্য-অডিও ফাইল সেভ ও আপলোড হবে না",
+            style = MaterialTheme.typography.bodySmall,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+          )
+        }
+        Switch(
+          checked = skipSilentRecordings,
+          onCheckedChange = onToggleSkipSilentRecordings,
+          modifier = Modifier.testTag("skip_silent_recordings_switch"),
+          colors =
+            SwitchDefaults.colors(
+              checkedThumbColor = MidnightNavy,
+              checkedTrackColor = EmeraldPrimary,
+            ),
+        )
       }
     }
   }

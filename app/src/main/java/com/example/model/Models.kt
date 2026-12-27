@@ -103,6 +103,26 @@ data class CallRecording(
 fun CallRecording.hasCloudAudio(): Boolean =
   audioChunkCount > 0L || audioUrl.isNotBlank()
 
+fun CallRecording.isWebhookFailureOnly(): Boolean {
+  if (UploadStatus.safeValueOf(uploadStatus) != UploadStatus.FAILED) return false
+  if (hasCloudAudio()) return true
+  if (httpResponseCode > 0L && httpResponseCode !in 200L..299L) return true
+  val resp = serverResponse.lowercase()
+  return resp.contains("ওয়েবহুক") ||
+    resp.contains("ওয়েবহুক") ||
+    resp.contains("ওয়েবসাইট") ||
+    resp.contains("ওয়েবসাইট") ||
+    resp.contains("webhook") ||
+    resp.contains("http 4") ||
+    resp.contains("http 5")
+}
+
+fun CallRecording.isFirestoreSyncFailed(): Boolean {
+  if (hasCloudAudio()) return false
+  if (UploadStatus.safeValueOf(uploadStatus) != UploadStatus.FAILED) return false
+  return !isWebhookFailureOnly()
+}
+
 fun CallRecording.isCloudStorageUploaded(): Boolean =
   UploadStatus.safeValueOf(uploadStatus) == UploadStatus.UPLOADED || hasCloudAudio()
 

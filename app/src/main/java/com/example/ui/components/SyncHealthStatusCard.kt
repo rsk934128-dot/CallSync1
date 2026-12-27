@@ -58,6 +58,7 @@ import androidx.compose.ui.unit.dp
 import com.example.model.CallRecording
 import com.example.model.UploadStatus
 import com.example.model.hasCloudAudio
+import com.example.model.isFirestoreSyncFailed
 import com.example.recording.FlushProgress
 import com.example.ui.theme.AmberContainer
 import com.example.ui.theme.AmberWarning
@@ -103,7 +104,7 @@ fun computeDualSyncSummary(
     val hasFsAudio = rec.hasCloudAudio()
     if (hasFsAudio) {
       fsSynced += 1
-    } else if (rawStatus == UploadStatus.FAILED) {
+    } else if (rec.isFirestoreSyncFailed()) {
       fsFailed += 1
     } else {
       fsMissing += 1

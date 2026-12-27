@@ -80,6 +80,7 @@ class CallRecordingEngine(
   @Volatile private var latestFrameAmplitude: Int = 0
   @Volatile private var audioSourceUsedLabel: String = "VOICE_RECOGNITION"
   @Volatile private var anySourceSilencedByOs: Boolean = false
+  @Volatile private var sessionSawVoipMode: Boolean = false
   @Volatile private var speakerEnabledByRecorder: Boolean = false
   @Volatile private var previousSpeakerState: Boolean = false
   @Volatile private var volumeBoostAppliedByRecorder: Boolean = false
@@ -114,6 +115,7 @@ class CallRecordingEngine(
     peakAmplitude = 0
     latestFrameAmplitude = 0
     anySourceSilencedByOs = false
+    sessionSawVoipMode = false
     silencedSources.clear()
 
     // Acquire WakeLock immediately so CPU doesn't sleep during call-connect delay or screen-off.
@@ -227,6 +229,25 @@ class CallRecordingEngine(
         }
         add("DEFAULT" to MediaRecorder.AudioSource.DEFAULT)
       }
+
+    val isVoipMode =
+      try {
+        (context.getSystemService(AudioManager::class.java)?.mode ?: AudioManager.MODE_NORMAL) ==
+          AudioManager.MODE_IN_COMMUNICATION
+      } catch (_: Exception) {
+        false
+      }
+    if (isVoipMode) {
+      sessionSawVoipMode = true
+      return buildList {
+        // Official VoIP-friendly capture order (no idle CAMCORDER override)
+        add("VOICE_RECOGNITION" to MediaRecorder.AudioSource.VOICE_RECOGNITION)
+        add("VOICE_COMMUNICATION" to MediaRecorder.AudioSource.VOICE_COMMUNICATION)
+        add("MIC" to MediaRecorder.AudioSource.MIC)
+        add("CAMCORDER" to MediaRecorder.AudioSource.CAMCORDER)
+        add("DEFAULT" to MediaRecorder.AudioSource.DEFAULT)
+      }
+    }
 
     // Try the last source that actually captured real speech on this device first.
     val preferredLabel = prefsStore.lastWorkingCallAudioSource.trim()
@@ -450,6 +471,9 @@ class CallRecordingEngine(
           } catch (_: Exception) {
             AudioManager.MODE_NORMAL
           }
+        if (currentMode == AudioManager.MODE_IN_COMMUNICATION) {
+          sessionSawVoipMode = true
+        }
         val inCallNow =
           currentMode == AudioManager.MODE_IN_CALL ||
             currentMode == AudioManager.MODE_IN_COMMUNICATION
@@ -919,10 +943,28 @@ class CallRecordingEngine(
           return@launch
         }
 
-        val fileSize = recordedFile.length()
-        val isOnlineNow = PendingCloudUploadManager.isNetworkAvailable(context)
         val lowSignalDuringCall =
           initialDirection != CallDirection.MANUAL && finalPeak < REAL_AUDIO_PEAK_THRESHOLD
+        val sawVoip = sessionSawVoipMode
+
+        if (initialDirection != CallDirection.MANUAL &&
+          prefsStore.skipSilentRecordings &&
+          finalOsSilenced &&
+          lowSignalDuringCall
+        ) {
+          safeDelete(recordedFile)
+          RecorderStateHolder.onStopped(
+            if (sawVoip) {
+              "নীরব VoIP রেকর্ডিং (${durationSec}s) বাদ দেওয়া হয়েছে — Android OS মাইক মিউট করেছে"
+            } else {
+              "নীরব রেকর্ডিং (${durationSec}s) বাদ দেওয়া হয়েছে — ক্লাউড স্টোরেজ পরিষ্কার রাখতে স্কিপ করা হলো"
+            }
+          )
+          return@launch
+        }
+
+        val fileSize = recordedFile.length()
+        val isOnlineNow = PendingCloudUploadManager.isNetworkAvailable(context)
         val accessBound = CallSyncCallAccessibilityService.isBound()
         val accessListedInSettings = CallSyncCallAccessibilityService.isEnabledInSettings(context)
         val silencedSummary =
@@ -932,6 +974,8 @@ class CallRecordingEngine(
 
         val initialInfo =
           when {
+            sawVoip && (finalOsSilenced || lowSignalDuringCall) ->
+              "অন্য VoIP প্ল্যাটফর্মের কলে Android মাইক্রোফোন মিউট করেছে — ওই প্ল্যাটফর্মের নিজস্ব রেকর্ডিং ব্যবহার করুন"
             (finalOsSilenced || lowSignalDuringCall) && !accessBound && accessListedInSettings ->
               "Accessibility সুইচ চালু থাকলেও ব্যাকগ্রাউন্ড সার্ভিসটি OS বন্ধ করেছে — Off→On করুন ও Auto-Launch চালু রাখুন"
             (finalOsSilenced || lowSignalDuringCall) && !accessBound ->
@@ -948,6 +992,8 @@ class CallRecordingEngine(
 
         RecorderStateHolder.onStopped(
           when {
+            sawVoip && (finalOsSilenced || lowSignalDuringCall) ->
+              "VoIP কলে Android OS মাইক মিউট করেছে (${durationSec}s) — ওই অ্যাপের নিজস্ব রেকর্ডিং ব্যবহার করুন"
             (finalOsSilenced || lowSignalDuringCall) && !accessBound && accessListedInSettings ->
               "Accessibility সার্ভিস বন্ধ ছিল (${durationSec}s) — সেটিংস থেকে Off→On করুন"
             (finalOsSilenced || lowSignalDuringCall) && !accessBound ->
@@ -1028,7 +1074,7 @@ class CallRecordingEngine(
               serverInfo = initialInfo,
             ),
         )
-        PendingCloudUploadManager.flushPendingUploads(context)
+        PendingCloudUploadManager.triggerImmediateFlushAsync(context, forceRetry = true)
       } catch (e: Exception) {
         Log.e(TAG, "Failed saving or uploading recording", e)
       } finally {

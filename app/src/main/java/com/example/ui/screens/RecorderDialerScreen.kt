@@ -166,6 +166,8 @@ fun RecorderDialerScreen(
   onToggleAutoSpeaker: (Boolean) -> Unit,
   minRecordingDurationSeconds: Int = 0,
   onSelectMinRecordingDuration: (Int) -> Unit = {},
+  skipSilentRecordings: Boolean = false,
+  onToggleSkipSilentRecordings: (Boolean) -> Unit = {},
   cloudStorageQuotaMb: Int = 500,
   onCycleCloudStorageQuotaMb: () -> Unit = {},
   queuedUploadCount: Int = 0,
@@ -179,6 +181,7 @@ fun RecorderDialerScreen(
   onRemoveDevice: (deviceId: String) -> Unit = {},
   onToggleDeviceAutoRecord: (deviceId: String, enabled: Boolean) -> Unit = { _, _ -> },
   onTriggerRemoteDeviceSync: (deviceId: String) -> Unit = {},
+  onTriggerAllDevicesSync: () -> Unit = {},
   onOpenDeviceRecordings: (deviceId: String) -> Unit = {},
   onStartRecording: (phoneNumber: String, contactName: String) -> Unit,
   onStopRecording: () -> Unit,
@@ -968,6 +971,8 @@ fun RecorderDialerScreen(
       SmartRecordingRulesCard(
         minDurationSeconds = minRecordingDurationSeconds,
         onSelectMinDuration = onSelectMinRecordingDuration,
+        skipSilentRecordings = skipSilentRecordings,
+        onToggleSkipSilentRecordings = onToggleSkipSilentRecordings,
       )
     }
 
@@ -1030,6 +1035,28 @@ fun RecorderDialerScreen(
                 style = MaterialTheme.typography.labelSmall,
                 color = CyanSecondary,
                 modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp),
+              )
+            }
+          }
+
+          if (devices.any { !it.deviceId.equals(currentDeviceId, ignoreCase = false) && DevicePlatform.safeValueOf(it.platform) == DevicePlatform.ANDROID }) {
+            FilledTonalButton(
+              onClick = onTriggerAllDevicesSync,
+              modifier =
+                Modifier.fillMaxWidth()
+                  .minimumInteractiveComponentSize()
+                  .testTag("sync_all_devices_button"),
+              contentPadding = PaddingValues(horizontal = 14.dp, vertical = 10.dp),
+            ) {
+              Icon(
+                imageVector = Icons.Rounded.Sync,
+                contentDescription = null,
+                modifier = Modifier.size(18.dp),
+              )
+              Spacer(modifier = Modifier.width(8.dp))
+              Text(
+                text = "সব কানেক্টেড ফোনে সিঙ্ক সিগন্যাল পাঠান",
+                style = MaterialTheme.typography.labelLarge,
               )
             }
           }
@@ -1253,7 +1280,7 @@ fun RecorderDialerScreen(
                       ) {
                         Text("কল দেখুন ($recCount)")
                       }
-                      if (effectiveFolder.isNotBlank()) {
+                      if (isAndroid && (!isThisDevice || effectiveFolder.isNotBlank())) {
                         FilledTonalButton(
                           onClick = { onTriggerRemoteDeviceSync(device.deviceId) },
                           modifier =

@@ -13,13 +13,16 @@ import com.example.data.GitHubUpdateChecker
 import com.example.data.GitHubUpdateUiState
 import com.example.data.LocalPrefsStore
 import com.example.data.WebsiteWebhookUploader
+import com.example.data.describeFirestoreErrorBn
 import com.example.model.AudioQuality
 import com.example.model.CallDirection
 import com.example.model.CallRecording
+import com.example.model.DevicePlatform
 import com.example.model.RegisteredDevice
 import com.example.model.UploadStatus
 import com.example.model.UserConfig
 import com.example.model.WebhookLog
+import com.example.model.hasCloudAudio
 import com.example.recording.AudioPlaybackManager
 import com.example.recording.AudioShareHelper
 import com.example.recording.CallMonitorService
@@ -35,6 +38,7 @@ import com.example.recording.PlaybackState
 import com.example.recording.RecorderStateHolder
 import com.example.recording.RepeatMode
 import com.example.recording.StorageCleanupManager
+import com.example.recording.StorageCleanupScheduler
 import com.example.recording.StorageCleanupSummary
 import com.example.recording.SyncNotificationHelper
 import com.example.ui.security.AppLockController
@@ -166,10 +170,18 @@ class CallSyncViewModel(
   val lastSyncError: StateFlow<String?> = PendingCloudUploadManager.lastErrorFlow
   val pendingQueueCount: StateFlow<Int> = PendingCloudUploadManager.pendingCountFlow
   val isOnlineFlow: StateFlow<Boolean> = PendingCloudUploadManager.isOnlineFlow
+  val lastSyncedEpochMs: StateFlow<Long> = PendingCloudUploadManager.lastSyncedEpochMsFlow
+
+  private val _isVerifyingSyncHealth = MutableStateFlow(false)
+  val isVerifyingSyncHealth: StateFlow<Boolean> = _isVerifyingSyncHealth.asStateFlow()
 
   private val _minRecordingDurationSeconds =
     MutableStateFlow(prefsStore.minRecordingDurationSeconds)
   val minRecordingDurationSeconds: StateFlow<Int> = _minRecordingDurationSeconds.asStateFlow()
+
+  private val _skipSilentRecordings =
+    MutableStateFlow(prefsStore.skipSilentRecordings)
+  val skipSilentRecordings: StateFlow<Boolean> = _skipSilentRecordings.asStateFlow()
 
   private val _cloudStorageQuotaMb = MutableStateFlow(prefsStore.cloudStorageQuotaMb)
   val cloudStorageQuotaMb: StateFlow<Int> = _cloudStorageQuotaMb.asStateFlow()
@@ -229,7 +241,8 @@ class CallSyncViewModel(
       repository.observeRecordings(currentUserId).onEach { list -> autoSyncMissingCloudChunks(list) },
       PendingCloudUploadManager.pendingItemsFlow,
       PendingCloudUploadManager.isFlushingFlow,
-    ) { remoteList, pendingItems, isFlushing ->
+      PendingCloudUploadManager.lastErrorFlow,
+    ) { remoteList, pendingItems, isFlushing, lastSyncErr ->
       val remoteIds = remoteList.mapTo(HashSet(remoteList.size)) { it.id }
       val deviceName = DeviceIdentityManager.getDeviceName(appContext)
       val localOnlyRecords =
@@ -242,6 +255,18 @@ class CallSyncViewModel(
           .sortedByDescending { it.createdAtEpochMs }
           .map { item ->
             val ts = Timestamp(Date(item.createdAtEpochMs.coerceAtLeast(1L)))
+            val displayStatus =
+              when {
+                isFlushing -> UploadStatus.UPLOADING.name
+                item.syncAttempts >= 3 -> UploadStatus.FAILED.name
+                else -> UploadStatus.PENDING.name
+              }
+            val displayMessage =
+              if (item.syncAttempts > 0 && !lastSyncErr.isNullOrBlank()) {
+                lastSyncErr
+              } else {
+                item.serverInfo
+              }
             CallRecording(
               id = item.targetRecordingId,
               userId = currentUserId,
@@ -254,11 +279,10 @@ class CallSyncViewModel(
               fileName = item.displayFileName,
               notes = item.notes,
               tags = item.tags,
-              uploadStatus =
-                if (isFlushing) UploadStatus.UPLOADING.name else UploadStatus.PENDING.name,
+              uploadStatus = displayStatus,
               webhookEndpoint = prefsStore.webhookUrl.trim(),
               httpResponseCode = 0L,
-              serverResponse = item.serverInfo,
+              serverResponse = displayMessage,
               uploadedAtEpochMs = 0L,
               audioUrl = "",
               audioChunkCount = 0L,
@@ -281,6 +305,15 @@ class CallSyncViewModel(
       if (_starredIds.value != mergedStars) {
         _starredIds.value = mergedStars
         prefsStore.setStarredRecordingIds(currentUserId, mergedStars)
+      }
+      val newestCloudUploadMs =
+        remoteList.maxOfOrNull { rec ->
+          if (rec.uploadedAtEpochMs > 0L) rec.uploadedAtEpochMs
+          else if (rec.hasCloudAudio()) rec.updatedAt?.toDate()?.time ?: rec.createdAt?.toDate()?.time ?: 0L
+          else 0L
+        } ?: 0L
+      if (newestCloudUploadMs > 0L) {
+        PendingCloudUploadManager.recordSuccessfulSync(appContext, newestCloudUploadMs)
       }
       maybeRunDailyAutoCleanupAndRefreshSummary(combined)
       UiState.Success(combined) as UiState<List<CallRecording>>
@@ -427,7 +460,7 @@ class CallSyncViewModel(
     }
   }
 
-  private suspend fun registerCurrentDeviceHeartbeat(autoRecordOverride: Boolean? = null) {
+  private suspend fun registerCurrentDeviceHeartbeat(autoRecordOverride: Boolean? = null): Result<String> {
     val pendingCount = PendingCloudUploadManager.pendingCountFlow.value
     val lastErr = PendingCloudUploadManager.lastErrorFlow.value?.trim().orEmpty()
     val heartbeatStatus: String? =
@@ -457,6 +490,7 @@ class CallSyncViewModel(
         DeviceIdentityManager.saveDeviceAlias(appContext, authoritativeName)
       }
     }
+    return result
   }
 
   private fun autoSyncMissingCloudChunks(recordings: List<CallRecording>) {
@@ -475,13 +509,15 @@ class CallSyncViewModel(
       }
 
     val candidates =
-      recordings.filter { rec ->
-        rec.id.isNotBlank() &&
-          rec.audioChunkCount == 0L &&
-          rec.audioUrl.isBlank() &&
-          !PendingCloudUploadManager.isRecordingQueued(rec.id) &&
-          !autoSyncedAttemptIds.contains(rec.id)
-      }
+      recordings
+        .filter { rec ->
+          rec.id.isNotBlank() &&
+            rec.audioChunkCount == 0L &&
+            rec.audioUrl.isBlank() &&
+            !PendingCloudUploadManager.isRecordingQueued(rec.id) &&
+            !autoSyncedAttemptIds.contains(rec.id)
+        }
+        .sortedBy { it.fileSizeBytes }
     if (staleStatusCandidates.isEmpty() && candidates.isEmpty()) return
 
     viewModelScope.launch {
@@ -587,7 +623,11 @@ class CallSyncViewModel(
       return
     }
 
-    if (recording.audioUrl.isNotBlank() || recording.audioChunkCount > 0L) {
+    val canProbeCloud =
+      recording.audioUrl.isNotBlank() ||
+        recording.audioChunkCount > 0L ||
+        PendingCloudUploadManager.isNetworkAvailable(appContext)
+    if (canProbeCloud) {
       playbackManager.setLoading(recording.id)
       viewModelScope.launch {
         val result = repository.downloadCloudAudioToVault(appContext, currentUserId, recording)
@@ -621,7 +661,11 @@ class CallSyncViewModel(
       return
     }
 
-    if (recording.audioUrl.isNotBlank() || recording.audioChunkCount > 0L) {
+    val canProbeCloud =
+      recording.audioUrl.isNotBlank() ||
+        recording.audioChunkCount > 0L ||
+        PendingCloudUploadManager.isNetworkAvailable(appContext)
+    if (canProbeCloud) {
       playbackManager.setLoading(recording.id)
       viewModelScope.launch {
         val result = repository.downloadCloudAudioToVault(appContext, currentUserId, recording)
@@ -731,6 +775,14 @@ class CallSyncViewModel(
     }
   }
 
+  fun setSkipSilentRecordings(enabled: Boolean) {
+    prefsStore.skipSilentRecordings = enabled
+    _skipSilentRecordings.value = enabled
+    _actionMessage.value =
+      if (enabled) "OS-মিউট বা পুরোপুরি নীরব রেকর্ডিং অটো-বাদ যাবে ✓"
+      else "সব রেকর্ডিংই সংরক্ষিত হবে (নীরব ফাইলসহ)"
+  }
+
   fun cycleCloudStorageQuotaMb() {
     val next = com.example.ui.components.nextCloudStorageQuotaMb(_cloudStorageQuotaMb.value)
     prefsStore.cloudStorageQuotaMb = next
@@ -790,8 +842,9 @@ class CallSyncViewModel(
   fun toggleAutoDeleteAfter30Days(enabled: Boolean) {
     prefsStore.autoDeleteUnstarredAfter30Days = enabled
     _autoDeleteAfter30Days.value = enabled
+    StorageCleanupScheduler.setEnabled(appContext, enabled)
     _actionMessage.value =
-      if (enabled) "৩০ দিনের বেশি পুরোনো আনস্টার্ড লোকাল অডিও অটো-ডিলিট চালু হয়েছে ✓"
+      if (enabled) "৩০ দিনের বেশি পুরোনো আনস্টার্ড লোকাল অডিও অটো-ডিলিট চালু হয়েছে (দৈনিক স্বয়ংক্রিয়) ✓"
       else "অটো-ডিলিট বন্ধ করা হয়েছে"
     if (enabled) {
       val currentList = (recordingsState.value as? UiState.Success)?.data.orEmpty()
@@ -810,6 +863,9 @@ class CallSyncViewModel(
     val list =
       recordingsOverride ?: (recordingsState.value as? UiState.Success)?.data.orEmpty()
     viewModelScope.launch(Dispatchers.IO) {
+      if (list.isNotEmpty()) {
+        StorageCleanupManager.syncProtectedStarredPaths(appContext, currentUserId, list)
+      }
       _storageSummary.value =
         StorageCleanupManager.computeSummary(
           context = appContext,
@@ -821,6 +877,9 @@ class CallSyncViewModel(
 
   private fun maybeRunDailyAutoCleanupAndRefreshSummary(recordings: List<CallRecording>) {
     viewModelScope.launch(Dispatchers.IO) {
+      if (recordings.isNotEmpty()) {
+        StorageCleanupManager.syncProtectedStarredPaths(appContext, currentUserId, recordings)
+      }
       val now = System.currentTimeMillis()
       val lastCleanup = prefsStore.lastAutoCleanupEpochMs
       val dueForAutoCleanup =
@@ -1126,12 +1185,20 @@ class CallSyncViewModel(
       _uploadingIds.update { it + recording.id }
 
       if (PendingCloudUploadManager.isRecordingQueued(recording.id)) {
-        val flushed = PendingCloudUploadManager.flushPendingUploads(appContext, forceRetry = true)
+        val flushed =
+          PendingCloudUploadManager.flushPendingUploads(
+            context = appContext,
+            forceRetry = true,
+            prioritizeRecordingId = recording.id,
+          )
         _uploadingIds.update { it - recording.id }
         val lastErr = PendingCloudUploadManager.lastErrorFlow.value
         _actionMessage.value =
           when {
-            flushed > 0 -> "ফোনের রেকর্ডিং আপনার অ্যাকাউন্ট ক্লাউডে সিঙ্ক হয়েছে ✓"
+            flushed > 0 && !PendingCloudUploadManager.isRecordingQueued(recording.id) ->
+              "ফোনের রেকর্ডিং আপনার অ্যাকাউন্ট ক্লাউডে সিঙ্ক হয়েছে ✓"
+            flushed > 0 ->
+              "অন্যান্য ${flushed}টি রেকর্ডিং সিঙ্ক হয়েছে — এই রেকর্ডিংটি আবার চেষ্টা চলছে"
             !PendingCloudUploadManager.isNetworkAvailable(appContext) ->
               "ইন্টারনেট নেই — রেকর্ডিং ফোনের ভেতরে আপনার অ্যাকাউন্টে নিরাপদে সেভ আছে"
             !lastErr.isNullOrBlank() -> lastErr
@@ -1188,7 +1255,7 @@ class CallSyncViewModel(
           _uploadingIds.update { it - recording.id }
           _actionMessage.value =
             if (chunkRes.isSuccess) "অডিও ওয়েবসাইট ক্লাউড ভল্টে সিঙ্ক হয়েছে ✓"
-            else chunkRes.exceptionOrNull()?.localizedMessage ?: "ক্লাউড সিঙ্ক ব্যর্থ হয়েছে"
+            else "Firestore ব্যর্থ: ${describeFirestoreErrorBn(chunkRes.exceptionOrNull())}"
           return@launch
         }
       }
@@ -1220,13 +1287,16 @@ class CallSyncViewModel(
 
       val nextStatus = if (outcome.success) UploadStatus.UPLOADED else UploadStatus.FAILED
       val uploadedAt = if (outcome.success) System.currentTimeMillis() else 0L
+      val finalServerMsg =
+        if (outcome.success) outcome.message
+        else "ওয়েবসাইট ওয়েবহুক ব্যর্থ (Firestore ✓): ${outcome.message}"
       repository.updateRecordingUploadStatus(
         userId = currentUserId,
         recordingId = recording.id,
         status = nextStatus,
         endpoint = targetUrl,
         httpCode = outcome.httpCode,
-        serverResponse = outcome.message,
+        serverResponse = finalServerMsg,
         uploadedAtEpochMs = uploadedAt,
         audioUrl = outcome.blobUrl,
       )
@@ -1273,29 +1343,42 @@ class CallSyncViewModel(
       _actionMessage.value = "একটি ব্যাচ আপলোড ইতিমধ্যে চলছে..."
       return
     }
-    val pending =
+    val remotePending =
       recordings.filter {
         val status = UploadStatus.safeValueOf(it.uploadStatus)
-        status == UploadStatus.PENDING ||
-          status == UploadStatus.FAILED ||
-          (it.audioChunkCount == 0L && it.audioUrl.isBlank())
+        !PendingCloudUploadManager.isRecordingQueued(it.id) &&
+          (status == UploadStatus.PENDING ||
+            status == UploadStatus.FAILED ||
+            (it.audioChunkCount == 0L && it.audioUrl.isBlank()))
       }
-    if (pending.isEmpty()) {
+    val hasQueued = PendingCloudUploadManager.hasPendingItems(appContext)
+    if (remotePending.isEmpty() && !hasQueued) {
       _actionMessage.value = "সিঙ্ক করার মতো কোনো অপেক্ষমাণ রেকর্ডিং নেই"
       return
     }
-    if (pending.size == 1) {
-      uploadRecordingToWebsite(pending.first())
+    if (remotePending.size == 1 && !hasQueued) {
+      uploadRecordingToWebsite(remotePending.first())
       return
     }
 
     batchUploadJob =
       viewModelScope.launch {
+        val queueFlushed =
+          if (hasQueued) {
+            PendingCloudUploadManager.flushPendingUploads(appContext, forceRetry = true)
+          } else {
+            0
+          }
+        val pending =
+          remotePending.filter { !PendingCloudUploadManager.isRecordingQueued(it.id) }
         val batchId =
           "batch_${java.util.UUID.randomUUID().toString().replace("-", "").take(16)}"
         val targetUrl = prefsStore.webhookUrl.trim()
         val hasValidWebhook = WebsiteWebhookUploader.isValidHttpUrl(targetUrl)
         val succeeded = mutableListOf<Pair<CallRecording, Boolean>>()
+        var lastChunkError: Throwable? = null
+        var lastWebhookError: String? = null
+        var skippedRemoteFiles = 0
 
         for (recording in pending) {
           if (recording.id.isBlank()) continue
@@ -1307,6 +1390,7 @@ class CallSyncViewModel(
               fileName = recording.fileName,
             )
           if (localFile == null || !localFile.exists() || localFile.length() <= 0L) {
+            skippedRemoteFiles += 1
             continue
           }
 
@@ -1322,6 +1406,11 @@ class CallSyncViewModel(
                   mimeType = recording.audioMimeType.ifBlank { "audio/mp4" },
                 )
               chunksReady = chunkRes.isSuccess
+              if (chunkRes.isSuccess) {
+                PendingCloudUploadManager.recordSuccessfulSync(appContext)
+              } else {
+                lastChunkError = chunkRes.exceptionOrNull()
+              }
             }
 
             if (!hasValidWebhook) {
@@ -1364,13 +1453,22 @@ class CallSyncViewModel(
 
             val nextStatus = if (outcome.success) UploadStatus.UPLOADED else UploadStatus.FAILED
             val uploadedAt = if (outcome.success) System.currentTimeMillis() else 0L
+            val serverMsg =
+              when {
+                outcome.success -> outcome.message
+                chunksReady -> "ওয়েবসাইট ওয়েবহুক ব্যর্থ (Firestore ✓): ${outcome.message}"
+                else -> outcome.message
+              }
+            if (!outcome.success) {
+              lastWebhookError = outcome.message
+            }
             repository.updateRecordingUploadStatus(
               userId = currentUserId,
               recordingId = recording.id,
               status = nextStatus,
               endpoint = targetUrl,
               httpCode = outcome.httpCode,
-              serverResponse = outcome.message,
+              serverResponse = serverMsg,
               uploadedAtEpochMs = uploadedAt,
               audioUrl = outcome.blobUrl,
             )
@@ -1390,6 +1488,7 @@ class CallSyncViewModel(
             )
 
             if (outcome.success) {
+              PendingCloudUploadManager.recordSuccessfulSync(appContext)
               succeeded += (recording to true)
             } else if (chunksReady && recording.audioChunkCount == 0L) {
               succeeded += (recording to false)
@@ -1479,8 +1578,21 @@ class CallSyncViewModel(
             )
           }
           _actionMessage.value = "১টি রেকর্ডিং ওয়েবসাইটে পাঠানো হয়েছে ✓"
+        } else if (queueFlushed > 0) {
+          _actionMessage.value = "${queueFlushed}টি অপেক্ষমাণ রেকর্ডিং ক্লাউডে সিঙ্ক সম্পন্ন হয়েছে ✓"
         } else {
-          _actionMessage.value = "কোনো অপেক্ষমাণ রেকর্ডিং আপলোড করা যায়নি"
+          val queueErr = PendingCloudUploadManager.lastErrorFlow.value
+          _actionMessage.value =
+            when {
+              lastChunkError != null ->
+                "Firestore ব্যর্থ: ${describeFirestoreErrorBn(lastChunkError)}"
+              !queueErr.isNullOrBlank() -> queueErr
+              !lastWebhookError.isNullOrBlank() ->
+                "ওয়েবসাইট ওয়েবহুক ব্যর্থ: $lastWebhookError"
+              skippedRemoteFiles > 0 ->
+                "${skippedRemoteFiles}টি রেকর্ডিংয়ের অডিও অন্য ডিভাইসে আছে — ওই ফোনে CallSync খুলে সিঙ্ক করুন"
+              else -> "কোনো অপেক্ষমাণ রেকর্ডিং আপলোড করা যায়নি"
+            }
         }
       }
   }
@@ -1704,6 +1816,79 @@ class CallSyncViewModel(
         if (result.isSuccess) "উক্ত ফোনে রিমোট ফোল্ডার সিঙ্ক অনুরোধ পাঠানো হয়েছে ✓"
         else result.exceptionOrNull()?.localizedMessage ?: "সিঙ্ক অনুরোধ পাঠানো যায়নি"
     }
+  }
+
+  fun triggerAllDevicesSync() {
+    viewModelScope.launch {
+      val androidIds =
+        (devicesState.value as? UiState.Success)?.data
+          ?.filter { DevicePlatform.safeValueOf(it.platform) == DevicePlatform.ANDROID }
+          ?.map { it.deviceId }
+          .orEmpty()
+      val remoteIds = androidIds.filter { it != currentDeviceId }
+      val result = repository.triggerAllDevicesSync(currentUserId, remoteIds)
+      syncDeviceCallFolderNow()
+      _actionMessage.value =
+        if (result.isSuccess) {
+          val count = result.getOrDefault(remoteIds.size)
+          if (count > 0) "${count}টি অন্য ফোনে রিমোট সিঙ্ক সিগন্যাল পাঠানো হয়েছে ✓"
+          else "সব ডিভাইসের জন্য রিমোট সিঙ্ক সিগন্যাল পাঠানো হয়েছে ✓"
+        } else {
+          result.exceptionOrNull()?.localizedMessage ?: "রিমোট সিঙ্ক সিগন্যাল পাঠানো যায়নি"
+        }
+    }
+  }
+
+  fun verifySyncHealthNow() {
+    if (_isVerifyingSyncHealth.value) return
+    viewModelScope.launch {
+      _isVerifyingSyncHealth.value = true
+      try {
+        PendingCloudUploadManager.refreshState(appContext)
+        val online = PendingCloudUploadManager.isNetworkAvailable(appContext)
+        if (!online) {
+          _actionMessage.value = "ফোন এখন অফলাইন — ইন্টারনেট এলেই অটো সিঙ্ক চালু হবে"
+          return@launch
+        }
+        val heartbeatRes = registerCurrentDeviceHeartbeat()
+        if (heartbeatRes.isFailure) {
+          val reason = describeFirestoreErrorBn(heartbeatRes.exceptionOrNull())
+          PendingCloudUploadManager.reportError("Firebase সংযোগ ব্যর্থ: $reason")
+          _actionMessage.value = "Firebase সংযোগ ব্যর্থ: $reason"
+          return@launch
+        }
+        PendingCloudUploadManager.recordSuccessfulSync(appContext)
+        val flushed = PendingCloudUploadManager.flushPendingUploads(appContext, forceRetry = true)
+        val remaining = PendingCloudUploadManager.pendingCountFlow.value
+        val lastErr = PendingCloudUploadManager.lastErrorFlow.value
+        if (remaining == 0) {
+          PendingCloudUploadManager.clearError()
+        }
+        _actionMessage.value =
+          when {
+            flushed > 0 && remaining == 0 ->
+              "সিঙ্ক হেলথ সুস্থ ✓ ${flushed}টি পেন্ডিং রেকর্ড আপলোড সম্পন্ন"
+            flushed > 0 ->
+              "${flushed}টি আপলোড সম্পন্ন (${remaining}টি এখনও অপেক্ষমাণ)"
+            remaining > 0 && !lastErr.isNullOrBlank() ->
+              lastErr
+            remaining > 0 ->
+              "${remaining}টি রেকর্ড অপেক্ষমাণ — ব্যাকগ্রাউন্ডে চেষ্টা চলছে"
+            else ->
+              "ক্লাউড ভল্ট সংযোগ সুস্থ ও রিয়েল-টাইমে সক্রিয় ✓"
+          }
+      } catch (e: Exception) {
+        val reason = describeFirestoreErrorBn(e)
+        PendingCloudUploadManager.reportError("Firebase যাচাই ব্যর্থ: $reason")
+        _actionMessage.value = "Firebase যাচাই ব্যর্থ: $reason"
+      } finally {
+        _isVerifyingSyncHealth.value = false
+      }
+    }
+  }
+
+  fun notifyDeviceIdCopied(deviceId: String) {
+    _actionMessage.value = "ডিভাইস আইডি কপি হয়েছে: $deviceId"
   }
 
   fun toggleAutoRecordQuick(enabled: Boolean) {
