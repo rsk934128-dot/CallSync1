@@ -2,6 +2,7 @@ package com.example.ui.screens
 
 import androidx.compose.foundation.border
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
@@ -17,6 +18,8 @@ import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.CheckCircle
+import androidx.compose.foundation.clickable
+import androidx.compose.material.icons.automirrored.rounded.ArrowForward
 import androidx.compose.material.icons.rounded.CloudQueue
 import androidx.compose.material.icons.rounded.CloudSync
 import androidx.compose.material.icons.rounded.Code
@@ -28,6 +31,7 @@ import androidx.compose.material.icons.rounded.Link
 import androidx.compose.material.icons.rounded.NotificationsActive
 import androidx.compose.material.icons.rounded.OpenInNew
 import androidx.compose.material.icons.rounded.Save
+import androidx.compose.material.icons.rounded.Schedule
 import androidx.compose.material.icons.rounded.Send
 import androidx.compose.material.icons.rounded.SystemUpdate
 import androidx.compose.material3.Button
@@ -62,15 +66,20 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.example.BuildConfig
+import com.example.data.FirestoreDiagnosticsState
 import com.example.data.GitHubUpdateUiState
 import com.example.model.AudioQuality
+import com.example.model.CallRecording
 import com.example.model.RegisteredDevice
 import com.example.model.UserConfig
 import com.example.model.WebhookLog
 import com.example.recording.FlushProgress
 import com.example.recording.StorageCleanupSummary
 import com.example.ui.UiState
+import com.example.model.BackupScheduleConfig
+import com.example.model.BackupWorkStatus
 import com.example.ui.components.AudioDiagnosticCard
+import com.example.ui.components.FirestoreQuotaDiagnosticsCard
 import com.example.ui.components.StorageCleanupControlCard
 import com.example.ui.components.SyncHealthDashboardCard
 import com.example.ui.security.AppLockSettingsCard
@@ -140,6 +149,15 @@ fun WebhookSetupScreen(
   onVerifySyncHealthNow: () -> Unit = {},
   onPingAllDevices: () -> Unit = {},
   onCopyDeviceId: (String) -> Unit = {},
+  recordings: List<CallRecording> = emptyList(),
+  cloudStorageQuotaMb: Int = 500,
+  firestoreDiagnostics: FirestoreDiagnosticsState = FirestoreDiagnosticsState(),
+  onRunFirestoreDiagnosticsProbe: () -> Unit = {},
+  onVerifyCompositeIndexes: () -> Unit = {},
+  onCycleCloudStorageQuotaMb: () -> Unit = {},
+  backupScheduleConfig: BackupScheduleConfig = BackupScheduleConfig(),
+  backupWorkStatus: BackupWorkStatus = BackupWorkStatus(),
+  onOpenBackupSchedule: () -> Unit = {},
 ) {
   val clipboardManager = LocalClipboardManager.current
   var webhookUrl by remember { mutableStateOf("") }
@@ -184,6 +202,90 @@ fun WebhookSetupScreen(
         initiallyExpanded = true,
         isVerifying = isVerifyingSyncHealth,
       )
+    }
+
+    // 0a. Firestore Usage, Quota Limits & Multi-Device Diagnostics Card
+    item(key = "firestore_quota_diagnostics_card") {
+      FirestoreQuotaDiagnosticsCard(
+        recordings = recordings,
+        devices = devices,
+        currentDeviceId = currentDeviceId,
+        isOnline = isOnline,
+        queuedUploadCount = queuedUploadCount,
+        quotaMb = cloudStorageQuotaMb,
+        lastSyncError = lastSyncError,
+        diagnosticsState = firestoreDiagnostics,
+        onRunDiagnosticsProbe = onRunFirestoreDiagnosticsProbe,
+        onVerifyCompositeIndexes = onVerifyCompositeIndexes,
+        onCycleQuotaMb = onCycleCloudStorageQuotaMb,
+        onCopyDeviceId = onCopyDeviceId,
+        initiallyExpanded = true,
+      )
+    }
+
+    // 0a-2. Automated Cloud Backup Schedule Settings Entry Card
+    item(key = "backup_schedule_entry_card") {
+      val isAuto = backupScheduleConfig.frequency.isAutomatic
+      Surface(
+        color = SlateCard,
+        shape = MaterialTheme.shapes.large,
+        modifier =
+          Modifier.fillMaxWidth()
+            .border(
+              1.dp,
+              if (isAuto) EmeraldPrimary.copy(alpha = 0.42f) else SlateBorder,
+              MaterialTheme.shapes.large,
+            )
+            .clickable { onOpenBackupSchedule() }
+            .testTag("open_backup_schedule_card"),
+      ) {
+        Row(
+          modifier = Modifier.fillMaxWidth().padding(14.dp),
+          verticalAlignment = Alignment.CenterVertically,
+          horizontalArrangement = Arrangement.spacedBy(12.dp),
+        ) {
+          Surface(
+            color = if (isAuto) EmeraldContainer else AmberContainer,
+            shape = MaterialTheme.shapes.medium,
+            modifier = Modifier.size(44.dp),
+          ) {
+            Box(contentAlignment = Alignment.Center) {
+              Icon(
+                imageVector = Icons.Rounded.Schedule,
+                contentDescription = null,
+                tint = if (isAuto) EmeraldBright else AmberWarning,
+                modifier = Modifier.size(22.dp),
+              )
+            }
+          }
+          Column(modifier = Modifier.weight(1f)) {
+            Text(
+              text = "অটো ব্যাকআপ শিডিউল",
+              style = MaterialTheme.typography.titleSmall,
+              fontWeight = FontWeight.SemiBold,
+              color = MaterialTheme.colorScheme.onSurface,
+            )
+            Text(
+              text =
+                "${backupScheduleConfig.frequency.labelBn} • ${backupScheduleConfig.networkPolicy.labelBn}",
+              style = MaterialTheme.typography.bodySmall,
+              color = if (isAuto) EmeraldBright else AmberWarning,
+            )
+            Text(
+              text =
+                if (isAuto) backupWorkStatus.stateLabelBn
+                else "স্বয়ংক্রিয় সিঙ্ক বন্ধ (ট্যাপ করে চালু করুন)",
+              style = MaterialTheme.typography.labelSmall,
+              color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+          }
+          Icon(
+            imageVector = Icons.AutoMirrored.Rounded.ArrowForward,
+            contentDescription = "শিডিউল সেটিংস খুলুন",
+            tint = EmeraldBright,
+          )
+        }
+      }
     }
 
     // 0b. One-Tap Audio Source & Microphone Clarity Diagnostic Tool (Tecno / Samsung / Realme)

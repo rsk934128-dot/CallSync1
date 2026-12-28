@@ -4,6 +4,13 @@ import android.content.Context
 import android.content.SharedPreferences
 import android.util.Base64
 import com.example.model.AudioQuality
+import com.example.model.BackupFrequency
+import com.example.model.BackupNetworkPolicy
+import com.example.model.BackupScheduleConfig
+import com.example.model.CallDirectionFilter
+import com.example.model.CallRecordingFilterConfig
+import com.example.model.CallRecordingFilterEvaluator
+import com.example.model.ContactFilterMode
 import java.io.File
 import java.nio.charset.StandardCharsets
 import java.security.MessageDigest
@@ -35,6 +42,33 @@ class LocalPrefsStore(context: Context) {
     get() = prefs.getBoolean(KEY_SKIP_SILENT_RECORDINGS, false)
     set(value) = prefs.edit().putBoolean(KEY_SKIP_SILENT_RECORDINGS, value).apply()
 
+  var callDirectionFilter: CallDirectionFilter
+    get() = CallDirectionFilter.safeValueOf(prefs.getString(KEY_CALL_DIRECTION_FILTER, CallDirectionFilter.ALL.name))
+    set(value) = prefs.edit().putString(KEY_CALL_DIRECTION_FILTER, value.name).apply()
+
+  var contactFilterMode: ContactFilterMode
+    get() = ContactFilterMode.safeValueOf(prefs.getString(KEY_CONTACT_FILTER_MODE, ContactFilterMode.ALL_NUMBERS.name))
+    set(value) = prefs.edit().putString(KEY_CONTACT_FILTER_MODE, value.name).apply()
+
+  var filteredContactNumbers: List<String>
+    get() =
+      decodeStringList(
+        prefs.getString(KEY_FILTERED_CONTACT_NUMBERS, null),
+        maxLen = 24,
+        maxCount = CallRecordingFilterEvaluator.MAX_FILTER_NUMBERS,
+      )
+    set(value) {
+      val sanitized = CallRecordingFilterEvaluator.sanitizeNumberList(value)
+      prefs.edit().putString(KEY_FILTERED_CONTACT_NUMBERS, encodeStringList(sanitized)).apply()
+    }
+
+  fun getCallRecordingFilterConfig(): CallRecordingFilterConfig =
+    CallRecordingFilterConfig(
+      directionFilter = callDirectionFilter,
+      contactFilterMode = contactFilterMode,
+      targetNumbers = filteredContactNumbers,
+    )
+
   var autoPlayNextRecording: Boolean
     get() = prefs.getBoolean(KEY_AUTO_PLAY_NEXT, true)
     set(value) = prefs.edit().putBoolean(KEY_AUTO_PLAY_NEXT, value).apply()
@@ -46,6 +80,70 @@ class LocalPrefsStore(context: Context) {
   var cloudStorageQuotaMb: Int
     get() = prefs.getInt(KEY_CLOUD_STORAGE_QUOTA_MB, 500).coerceIn(100, 10240)
     set(value) = prefs.edit().putInt(KEY_CLOUD_STORAGE_QUOTA_MB, value.coerceIn(100, 10240)).apply()
+
+  var backupFrequency: BackupFrequency
+    get() = BackupFrequency.safeValueOf(prefs.getString(KEY_BACKUP_FREQUENCY, BackupFrequency.EVERY_15_MIN.name))
+    set(value) = prefs.edit().putString(KEY_BACKUP_FREQUENCY, value.name).apply()
+
+  var backupNetworkPolicy: BackupNetworkPolicy
+    get() = BackupNetworkPolicy.safeValueOf(prefs.getString(KEY_BACKUP_NETWORK_POLICY, BackupNetworkPolicy.ANY_NETWORK.name))
+    set(value) = prefs.edit().putString(KEY_BACKUP_NETWORK_POLICY, value.name).apply()
+
+  var backupRequireCharging: Boolean
+    get() = prefs.getBoolean(KEY_BACKUP_REQUIRE_CHARGING, false)
+    set(value) = prefs.edit().putBoolean(KEY_BACKUP_REQUIRE_CHARGING, value).apply()
+
+  var backupRequireBatteryNotLow: Boolean
+    get() = prefs.getBoolean(KEY_BACKUP_REQUIRE_BATTERY_NOT_LOW, true)
+    set(value) = prefs.edit().putBoolean(KEY_BACKUP_REQUIRE_BATTERY_NOT_LOW, value).apply()
+
+  var backupLastScheduledAtEpochMs: Long
+    get() = prefs.getLong(KEY_BACKUP_LAST_SCHEDULED_MS, 0L)
+    set(value) = prefs.edit().putLong(KEY_BACKUP_LAST_SCHEDULED_MS, value).apply()
+
+  var backupLastRunAtEpochMs: Long
+    get() = prefs.getLong(KEY_BACKUP_LAST_RUN_MS, 0L)
+    set(value) = prefs.edit().putLong(KEY_BACKUP_LAST_RUN_MS, value).apply()
+
+  var backupLastRunUploadedCount: Int
+    get() = prefs.getInt(KEY_BACKUP_LAST_RUN_UPLOADED, 0)
+    set(value) = prefs.edit().putInt(KEY_BACKUP_LAST_RUN_UPLOADED, value).apply()
+
+  var backupLastRunStatusLabel: String
+    get() = prefs.getString(KEY_BACKUP_LAST_RUN_STATUS, "") ?: ""
+    set(value) = prefs.edit().putString(KEY_BACKUP_LAST_RUN_STATUS, value).apply()
+
+  fun getBackupScheduleConfig(): BackupScheduleConfig =
+    BackupScheduleConfig(
+      frequency = backupFrequency,
+      networkPolicy = backupNetworkPolicy,
+      requireCharging = backupRequireCharging,
+      requireBatteryNotLow = backupRequireBatteryNotLow,
+      lastScheduledAtEpochMs = backupLastScheduledAtEpochMs,
+      lastRunAtEpochMs = backupLastRunAtEpochMs,
+      lastRunUploadedCount = backupLastRunUploadedCount,
+      lastRunStatusLabel = backupLastRunStatusLabel,
+    )
+
+  fun saveBackupScheduleConfig(config: BackupScheduleConfig) {
+    prefs
+      .edit()
+      .putString(KEY_BACKUP_FREQUENCY, config.frequency.name)
+      .putString(KEY_BACKUP_NETWORK_POLICY, config.networkPolicy.name)
+      .putBoolean(KEY_BACKUP_REQUIRE_CHARGING, config.requireCharging)
+      .putBoolean(KEY_BACKUP_REQUIRE_BATTERY_NOT_LOW, config.requireBatteryNotLow)
+      .putLong(KEY_BACKUP_LAST_SCHEDULED_MS, config.lastScheduledAtEpochMs)
+      .apply()
+  }
+
+  fun recordBackupWorkerRun(uploadedCount: Int, statusLabel: String) {
+    prefs
+      .edit()
+      .putLong(KEY_BACKUP_LAST_RUN_MS, System.currentTimeMillis())
+      .putInt(KEY_BACKUP_LAST_RUN_UPLOADED, uploadedCount.coerceAtLeast(0))
+      .putString(KEY_BACKUP_LAST_RUN_STATUS, statusLabel.take(120))
+      .apply()
+  }
 
   var autoUploadToWebsite: Boolean
     get() = prefs.getBoolean(KEY_AUTO_UPLOAD, true)
@@ -560,9 +658,20 @@ class LocalPrefsStore(context: Context) {
     private const val KEY_LAST_ACCESSIBILITY_ALERT_MS = "callsync_last_accessibility_alert_ms"
     private const val KEY_MIN_RECORDING_DURATION_SEC = "callsync_min_recording_duration_sec"
     private const val KEY_SKIP_SILENT_RECORDINGS = "callsync_skip_silent_recordings"
+    private const val KEY_CALL_DIRECTION_FILTER = "callsync_call_direction_filter"
+    private const val KEY_CONTACT_FILTER_MODE = "callsync_contact_filter_mode"
+    private const val KEY_FILTERED_CONTACT_NUMBERS = "callsync_filtered_contact_numbers"
     private const val KEY_AUTO_PLAY_NEXT = "callsync_auto_play_next"
     private const val KEY_PLAYBACK_REPEAT_MODE = "callsync_playback_repeat_mode"
     private const val KEY_CLOUD_STORAGE_QUOTA_MB = "callsync_cloud_storage_quota_mb"
+    private const val KEY_BACKUP_FREQUENCY = "callsync_backup_frequency"
+    private const val KEY_BACKUP_NETWORK_POLICY = "callsync_backup_network_policy"
+    private const val KEY_BACKUP_REQUIRE_CHARGING = "callsync_backup_require_charging"
+    private const val KEY_BACKUP_REQUIRE_BATTERY_NOT_LOW = "callsync_backup_require_battery_not_low"
+    private const val KEY_BACKUP_LAST_SCHEDULED_MS = "callsync_backup_last_scheduled_ms"
+    private const val KEY_BACKUP_LAST_RUN_MS = "callsync_backup_last_run_ms"
+    private const val KEY_BACKUP_LAST_RUN_UPLOADED = "callsync_backup_last_run_uploaded"
+    private const val KEY_BACKUP_LAST_RUN_STATUS = "callsync_backup_last_run_status"
     private const val KEY_STARRED_IDS_PREFIX = "callsync_starred_ids_"
     private const val KEY_STARRED_PATHS_PREFIX = "callsync_starred_paths_"
     private const val KEY_SAVED_SEARCHES_PREFIX = "callsync_saved_searches_"

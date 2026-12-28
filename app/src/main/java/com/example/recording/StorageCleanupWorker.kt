@@ -10,12 +10,14 @@ import androidx.work.WorkManager
 import androidx.work.WorkerParameters
 import com.example.R
 import com.example.data.AppCheckInitializer
+import com.example.data.FirestoreIndexVerifier
 import com.example.data.LocalPrefsStore
 import com.example.model.CallRecording
 import com.google.firebase.Firebase
 import com.google.firebase.auth.auth
 import com.google.firebase.firestore.DocumentSnapshot
 import com.google.firebase.firestore.FirebaseFirestore
+import com.google.firebase.firestore.Query
 import com.google.firebase.firestore.Source
 import java.util.concurrent.TimeUnit
 import kotlinx.coroutines.CancellationException
@@ -99,9 +101,29 @@ class StorageCleanupWorker(
           context.applicationContext.getString(R.string.firestore_database_id)
         )
       val col = db.collection("users").document(userId).collection("recordings")
+      val primaryQuery =
+        if (FirestoreIndexVerifier.shouldUseFallback(FirestoreIndexVerifier.KEY_RECORDINGS_TIMELINE)) {
+          col.limit(MAX_SAFETY_FETCH_DOCS)
+        } else {
+          col.orderBy("createdAt", Query.Direction.DESCENDING).limit(MAX_SAFETY_FETCH_DOCS)
+        }
       val snap =
-        withTimeoutOrNull(15_000L) { col.get(Source.SERVER).await() }
-          ?: withTimeoutOrNull(5_000L) { col.get(Source.CACHE).await() }
+        try {
+          withTimeoutOrNull(12_000L) { primaryQuery.get(Source.SERVER).await() }
+        } catch (ce: CancellationException) {
+          throw ce
+        } catch (queryErr: Exception) {
+          if (FirestoreIndexVerifier.isMissingIndexError(queryErr)) {
+            FirestoreIndexVerifier.markFallbackRequired(
+              FirestoreIndexVerifier.KEY_RECORDINGS_TIMELINE,
+              queryErr.message,
+            )
+            withTimeoutOrNull(10_000L) { col.limit(MAX_SAFETY_FETCH_DOCS).get(Source.SERVER).await() }
+          } else {
+            throw queryErr
+          }
+        }
+          ?: withTimeoutOrNull(5_000L) { col.limit(MAX_SAFETY_FETCH_DOCS).get(Source.CACHE).await() }
       snap?.toObjects(
         CallRecording::class.java,
         DocumentSnapshot.ServerTimestampBehavior.ESTIMATE,
@@ -116,6 +138,7 @@ class StorageCleanupWorker(
 
   companion object {
     const val TAG = "StorageCleanupWorker"
+    private const val MAX_SAFETY_FETCH_DOCS = 500L
   }
 }
 

@@ -44,6 +44,7 @@ import androidx.compose.material.icons.rounded.AccessTime
 import androidx.compose.material.icons.rounded.CloudDone
 import androidx.compose.material.icons.rounded.CloudUpload
 import androidx.compose.material.icons.rounded.DeleteOutline
+import androidx.compose.material.icons.rounded.Download
 import androidx.compose.material.icons.rounded.Edit
 import androidx.compose.material.icons.rounded.ErrorOutline
 import androidx.compose.material.icons.rounded.Forward10
@@ -71,8 +72,6 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
-import androidx.compose.material3.Slider
-import androidx.compose.material3.SliderDefaults
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.minimumInteractiveComponentSize
@@ -135,8 +134,12 @@ fun RecordingItemCard(
   playbackSpeed: Float = 1.0f,
   positionMs: Int,
   durationMs: Int,
+  waveformAmplitudes: List<Float> = emptyList(),
+  isWaveformLoading: Boolean = false,
+  isWaveformReal: Boolean = false,
   isUploading: Boolean,
   isSharing: Boolean = false,
+  isDownloading: Boolean = false,
   onToggleSelect: () -> Unit,
   onToggleStar: () -> Unit = {},
   onTogglePlay: () -> Unit,
@@ -146,6 +149,7 @@ fun RecordingItemCard(
   onCycleSpeed: () -> Unit = {},
   onToggleSpeechBoost: () -> Unit,
   onShare: () -> Unit = {},
+  onDownload: () -> Unit = {},
   onUpload: () -> Unit,
   onTagClick: (String) -> Unit,
   onEdit: () -> Unit,
@@ -714,31 +718,16 @@ fun RecordingItemCard(
                 modifier = Modifier.testTag("speech_boost_toggle"),
               )
             }
-            Slider(
-              value = positionMs.toFloat().coerceIn(0f, durationMs.toFloat()),
-              onValueChange = { onSeek(it.toInt()) },
-              valueRange = 0f..durationMs.toFloat(),
-              colors =
-                SliderDefaults.colors(
-                  thumbColor = EmeraldBright,
-                  activeTrackColor = EmeraldPrimary,
-                ),
+            Spacer(modifier = Modifier.height(6.dp))
+            PlaybackWaveformVisualizer(
+              amplitudes = waveformAmplitudes,
+              positionMs = positionMs,
+              durationMs = durationMs,
+              isPlaying = isPlaying,
+              isLoading = isWaveformLoading,
+              isRealWaveform = isWaveformReal,
+              onSeek = onSeek,
             )
-            Row(
-              modifier = Modifier.fillMaxWidth(),
-              horizontalArrangement = Arrangement.SpaceBetween,
-            ) {
-              Text(
-                text = formatDurationMmSs((positionMs / 1000L)),
-                style = MaterialTheme.typography.labelSmall,
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
-              )
-              Text(
-                text = formatDurationMmSs((durationMs / 1000L)),
-                style = MaterialTheme.typography.labelSmall,
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
-              )
-            }
             Row(
               modifier = Modifier.fillMaxWidth().padding(top = 6.dp),
               horizontalArrangement = Arrangement.SpaceBetween,
@@ -854,18 +843,21 @@ fun RecordingItemCard(
       }
 
       // Action bar
-      Row(
+      FlowRow(
         modifier = Modifier.fillMaxWidth(),
         horizontalArrangement = Arrangement.SpaceBetween,
-        verticalAlignment = Alignment.CenterVertically,
+        verticalArrangement = Arrangement.spacedBy(4.dp),
       ) {
-        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+        Row(
+          horizontalArrangement = Arrangement.spacedBy(6.dp),
+          verticalAlignment = Alignment.CenterVertically,
+        ) {
           OutlinedButton(
             onClick = onTogglePlay,
             enabled = !isLoadingAudio,
             modifier = Modifier.minimumInteractiveComponentSize().testTag("play_button_${recording.id}"),
             shape = RoundedCornerShape(12.dp),
-            contentPadding = PaddingValues(horizontal = 14.dp, vertical = 8.dp),
+            contentPadding = PaddingValues(horizontal = 10.dp, vertical = 8.dp),
           ) {
             if (isLoadingAudio) {
               CircularProgressIndicator(
@@ -874,7 +866,7 @@ fun RecordingItemCard(
                 strokeWidth = 2.dp,
               )
               Spacer(modifier = Modifier.width(6.dp))
-              Text("লোড...", color = EmeraldBright)
+              Text("লোড...", color = EmeraldBright, maxLines = 1)
             } else {
               Icon(
                 imageVector = if (isPlaying) Icons.Rounded.Pause else Icons.Rounded.PlayArrow,
@@ -883,7 +875,7 @@ fun RecordingItemCard(
                 modifier = Modifier.size(18.dp),
               )
               Spacer(modifier = Modifier.width(4.dp))
-              Text(if (isPlaying) "থামান" else "শুনুন", color = EmeraldBright)
+              Text(if (isPlaying) "থামান" else "শুনুন", color = EmeraldBright, maxLines = 1)
             }
           }
 
@@ -899,7 +891,7 @@ fun RecordingItemCard(
                 containerColor = if (isFailedUpload) CoralError else SlateElevated,
                 contentColor = if (isFailedUpload) MaterialTheme.colorScheme.onError else MaterialTheme.colorScheme.onSurface,
               ),
-            contentPadding = PaddingValues(horizontal = 12.dp, vertical = 8.dp),
+            contentPadding = PaddingValues(horizontal = 10.dp, vertical = 8.dp),
           ) {
             if (isUploading) {
               CircularProgressIndicator(
@@ -915,7 +907,7 @@ fun RecordingItemCard(
                 modifier = Modifier.size(18.dp),
               )
             }
-            Spacer(modifier = Modifier.width(6.dp))
+            Spacer(modifier = Modifier.width(4.dp))
             Text(
               text =
                 when {
@@ -930,7 +922,27 @@ fun RecordingItemCard(
           }
         }
 
-        Row {
+        Row(verticalAlignment = Alignment.CenterVertically) {
+          IconButton(
+            onClick = onDownload,
+            enabled = !isDownloading,
+            modifier = Modifier.minimumInteractiveComponentSize().testTag("download_button_${recording.id}"),
+          ) {
+            if (isDownloading) {
+              CircularProgressIndicator(
+                modifier = Modifier.size(16.dp),
+                color = EmeraldBright,
+                strokeWidth = 2.dp,
+              )
+            } else {
+              Icon(
+                imageVector = Icons.Rounded.Download,
+                contentDescription = "অডিও ডাউনলোড করুন",
+                tint = EmeraldBright,
+                modifier = Modifier.size(20.dp),
+              )
+            }
+          }
           IconButton(
             onClick = onShare,
             enabled = !isSharing,

@@ -9,14 +9,23 @@ import android.util.Log
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import com.example.data.CallSyncRepository
+import com.example.data.FirestoreDiagnosticsState
 import com.example.data.GitHubUpdateChecker
 import com.example.data.GitHubUpdateUiState
 import com.example.data.LocalPrefsStore
 import com.example.data.WebsiteWebhookUploader
 import com.example.data.describeFirestoreErrorBn
 import com.example.model.AudioQuality
+import com.example.model.BackupFrequency
+import com.example.model.BackupNetworkPolicy
+import com.example.model.BackupScheduleConfig
+import com.example.model.BackupWorkStatus
 import com.example.model.CallDirection
+import com.example.model.CallDirectionFilter
 import com.example.model.CallRecording
+import com.example.model.CallRecordingFilterConfig
+import com.example.model.CallRecordingFilterEvaluator
+import com.example.model.ContactFilterMode
 import com.example.model.DevicePlatform
 import com.example.model.RegisteredDevice
 import com.example.model.UploadStatus
@@ -25,6 +34,7 @@ import com.example.model.WebhookLog
 import com.example.model.hasCloudAudio
 import com.example.recording.AudioPlaybackManager
 import com.example.recording.AudioShareHelper
+import com.example.recording.BackupExportFormat
 import com.example.recording.CallMonitorService
 import com.example.recording.CallRecorderService
 import com.example.recording.CsvReportExporter
@@ -34,6 +44,7 @@ import com.example.recording.FlushProgress
 import com.example.recording.HiddenVaultStorage
 import com.example.recording.LiveRecorderState
 import com.example.recording.PendingCloudUploadManager
+import com.example.recording.PendingUploadSyncScheduler
 import com.example.recording.PlaybackState
 import com.example.recording.RecorderStateHolder
 import com.example.recording.RepeatMode
@@ -41,6 +52,11 @@ import com.example.recording.StorageCleanupManager
 import com.example.recording.StorageCleanupScheduler
 import com.example.recording.StorageCleanupSummary
 import com.example.recording.SyncNotificationHelper
+import com.example.ui.screens.buildBackupFileName
+import com.example.ui.screens.buildRecordingsCsv
+import com.example.ui.screens.buildRecordingsExcelXml
+import com.example.ui.screens.buildRecordingsJson
+import com.example.ui.screens.formatFileSize
 import com.example.ui.security.AppLockController
 import com.google.firebase.Timestamp
 import com.google.firebase.firestore.FirebaseFirestoreException
@@ -48,12 +64,15 @@ import java.io.File
 import java.util.Date
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.catch
 import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.flatMapLatest
+import kotlinx.coroutines.flow.flowOf
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.onEach
 import kotlinx.coroutines.flow.stateIn
@@ -160,8 +179,14 @@ class CallSyncViewModel(
   private val _sharingRecordingId = MutableStateFlow<String?>(null)
   val sharingRecordingId: StateFlow<String?> = _sharingRecordingId.asStateFlow()
 
+  private val _downloadingRecordingId = MutableStateFlow<String?>(null)
+  val downloadingRecordingId: StateFlow<String?> = _downloadingRecordingId.asStateFlow()
+
   private val _isExportingCsv = MutableStateFlow(false)
   val isExportingCsv: StateFlow<Boolean> = _isExportingCsv.asStateFlow()
+
+  private val _isBatchDeleting = MutableStateFlow(false)
+  val isBatchDeleting: StateFlow<Boolean> = _isBatchDeleting.asStateFlow()
 
   private val _downloadAllProgress = MutableStateFlow<Pair<Int, Int>?>(null)
   val downloadAllProgress: StateFlow<Pair<Int, Int>?> = _downloadAllProgress.asStateFlow()
@@ -175,6 +200,9 @@ class CallSyncViewModel(
   private val _isVerifyingSyncHealth = MutableStateFlow(false)
   val isVerifyingSyncHealth: StateFlow<Boolean> = _isVerifyingSyncHealth.asStateFlow()
 
+  private val _firestoreDiagnostics = MutableStateFlow(FirestoreDiagnosticsState())
+  val firestoreDiagnostics: StateFlow<FirestoreDiagnosticsState> = _firestoreDiagnostics.asStateFlow()
+
   private val _minRecordingDurationSeconds =
     MutableStateFlow(prefsStore.minRecordingDurationSeconds)
   val minRecordingDurationSeconds: StateFlow<Int> = _minRecordingDurationSeconds.asStateFlow()
@@ -183,8 +211,32 @@ class CallSyncViewModel(
     MutableStateFlow(prefsStore.skipSilentRecordings)
   val skipSilentRecordings: StateFlow<Boolean> = _skipSilentRecordings.asStateFlow()
 
+  private val _callFilterConfig =
+    MutableStateFlow(prefsStore.getCallRecordingFilterConfig())
+  val callFilterConfig: StateFlow<CallRecordingFilterConfig> = _callFilterConfig.asStateFlow()
+
   private val _cloudStorageQuotaMb = MutableStateFlow(prefsStore.cloudStorageQuotaMb)
   val cloudStorageQuotaMb: StateFlow<Int> = _cloudStorageQuotaMb.asStateFlow()
+
+  private val _backupScheduleConfig =
+    MutableStateFlow(prefsStore.getBackupScheduleConfig())
+  val backupScheduleConfig: StateFlow<BackupScheduleConfig> =
+    _backupScheduleConfig.asStateFlow()
+
+  val backupWorkStatus: StateFlow<BackupWorkStatus> =
+    PendingUploadSyncScheduler.observePeriodicWorkStatus(appContext)
+      .onEach {
+        // Keep last-run metadata fresh after a worker execution finishes.
+        val latest = prefsStore.getBackupScheduleConfig()
+        if (_backupScheduleConfig.value != latest) {
+          _backupScheduleConfig.value = latest
+        }
+      }
+      .stateIn(
+        scope = viewModelScope,
+        started = SharingStarted.WhileSubscribed(STOP_TIMEOUT_MILLIS),
+        initialValue = BackupWorkStatus(),
+      )
 
   private var pendingVaultPrefWrites = 0
   private var autoCleanupAttemptedThisSession = false
@@ -334,6 +386,74 @@ class CallSyncViewModel(
         initialValue = UiState.Loading,
       )
 
+  data class FirestoreDateRangeQuery(
+    val startEpochMs: Long?,
+    val endEpochMs: Long?,
+  )
+
+  sealed interface DateRangeQueryUiState {
+    data object Idle : DateRangeQueryUiState
+    data object Loading : DateRangeQueryUiState
+    data class Success(val records: List<CallRecording>) : DateRangeQueryUiState
+    data class Error(val message: String) : DateRangeQueryUiState
+  }
+
+  private val _activeDateRangeQuery = MutableStateFlow<FirestoreDateRangeQuery?>(null)
+  val activeDateRangeQuery: StateFlow<FirestoreDateRangeQuery?> =
+    _activeDateRangeQuery.asStateFlow()
+
+  @OptIn(ExperimentalCoroutinesApi::class)
+  val dateRangeQueryState: StateFlow<DateRangeQueryUiState> =
+    _activeDateRangeQuery
+      .flatMapLatest { range ->
+        if (range == null || (range.startEpochMs == null && range.endEpochMs == null)) {
+          flowOf(DateRangeQueryUiState.Idle)
+        } else {
+          repository
+            .observeRecordingsByDateRange(
+              userId = currentUserId,
+              startEpochMs = range.startEpochMs,
+              endEpochMs = range.endEpochMs,
+            )
+            .map<List<CallRecording>, DateRangeQueryUiState> { DateRangeQueryUiState.Success(it) }
+            .onStartLoading()
+            .catch { error ->
+              val firestoreError =
+                generateSequence(error) { it.cause }
+                  .filterIsInstance<FirebaseFirestoreException>()
+                  .firstOrNull()
+              if (firestoreError == null && error is CancellationException) throw error
+              val rootError = firestoreError ?: error
+              Log.w(TAG, "Error observing recordings date range", rootError)
+              emit(DateRangeQueryUiState.Error(describeFirestoreErrorBn(rootError)))
+            }
+        }
+      }
+      .stateIn(
+        scope = viewModelScope,
+        started = SharingStarted.WhileSubscribed(STOP_TIMEOUT_MILLIS),
+        initialValue = DateRangeQueryUiState.Idle,
+      )
+
+  private fun kotlinx.coroutines.flow.Flow<DateRangeQueryUiState>.onStartLoading():
+    kotlinx.coroutines.flow.Flow<DateRangeQueryUiState> =
+    kotlinx.coroutines.flow.flow {
+      emit(DateRangeQueryUiState.Loading)
+      collect { emit(it) }
+    }
+
+  fun updateFirestoreDateRangeQuery(startEpochMs: Long?, endEpochMs: Long?) {
+    val next =
+      if (startEpochMs == null && endEpochMs == null) {
+        null
+      } else {
+        FirestoreDateRangeQuery(startEpochMs = startEpochMs, endEpochMs = endEpochMs)
+      }
+    if (_activeDateRangeQuery.value != next) {
+      _activeDateRangeQuery.value = next
+    }
+  }
+
   val uploadLogsState: StateFlow<UiState<List<WebhookLog>>> =
     repository
       .observeUploadLogs(currentUserId)
@@ -431,6 +551,9 @@ class CallSyncViewModel(
             refreshNoMedia = false,
           )
         }
+      }
+      if (PendingCloudUploadManager.isNetworkAvailable(appContext)) {
+        runCompositeIndexVerification(showToast = false)
       }
       if (PendingCloudUploadManager.hasPendingItems(appContext) &&
         PendingCloudUploadManager.isNetworkAvailable(appContext)
@@ -638,7 +761,7 @@ class CallSyncViewModel(
           .onFailure { err ->
             playbackManager.reportError(
               recording.id,
-              err.localizedMessage ?: "ক্লাউড থেকে অডিও নামানো যায়নি",
+              describeFirestoreErrorBn(err),
             )
           }
       }
@@ -676,7 +799,7 @@ class CallSyncViewModel(
           .onFailure { err ->
             playbackManager.reportError(
               recording.id,
-              err.localizedMessage ?: "ক্লাউড থেকে অডিও নামানো যায়নি",
+              describeFirestoreErrorBn(err),
             )
           }
       }
@@ -783,12 +906,94 @@ class CallSyncViewModel(
       else "সব রেকর্ডিংই সংরক্ষিত হবে (নীরব ফাইলসহ)"
   }
 
+  fun setCallDirectionFilter(filter: CallDirectionFilter) {
+    prefsStore.callDirectionFilter = filter
+    _callFilterConfig.update { it.copy(directionFilter = filter) }
+    _actionMessage.value = "কল দিকনির্দেশ ফিল্টার: ${filter.labelBn} ✓"
+  }
+
+  fun setContactFilterMode(mode: ContactFilterMode) {
+    prefsStore.contactFilterMode = mode
+    _callFilterConfig.update { it.copy(contactFilterMode = mode) }
+    _actionMessage.value = "নম্বর ফিল্টার মোড: ${mode.labelBn} ✓"
+  }
+
+  fun addFilteredContactNumber(rawNumber: String) {
+    val clean = CallRecordingFilterEvaluator.sanitizeNumberEntry(rawNumber)
+    if (clean == null) {
+      _actionMessage.value = "সঠিক ফোন নম্বর লিখুন (কমপক্ষে ৩ ডিজিট)"
+      return
+    }
+    val current = _callFilterConfig.value.targetNumbers
+    val updated = CallRecordingFilterEvaluator.sanitizeNumberList(listOf(clean) + current)
+    if (updated.size == current.size &&
+      current.any { CallRecordingFilterEvaluator.matchesNumber(it, clean) }
+    ) {
+      _actionMessage.value = "$clean আগেই তালিকায় আছে"
+      return
+    }
+    prefsStore.filteredContactNumbers = updated
+    _callFilterConfig.update { it.copy(targetNumbers = updated) }
+    _actionMessage.value = "ফিল্টার তালিকায় যোগ হয়েছে: $clean ✓"
+  }
+
+  fun removeFilteredContactNumber(number: String) {
+    val updated =
+      _callFilterConfig.value.targetNumbers.filterNot {
+        it == number || CallRecordingFilterEvaluator.matchesNumber(it, number)
+      }
+    prefsStore.filteredContactNumbers = updated
+    _callFilterConfig.update { it.copy(targetNumbers = updated) }
+    _actionMessage.value = "তালিকা থেকে সরানো হয়েছে: $number"
+  }
+
+  fun clearFilteredContactNumbers() {
+    prefsStore.filteredContactNumbers = emptyList()
+    _callFilterConfig.update { it.copy(targetNumbers = emptyList()) }
+    _actionMessage.value = "ফিল্টার নম্বর তালিকা পরিষ্কার করা হয়েছে"
+  }
+
   fun cycleCloudStorageQuotaMb() {
     val next = com.example.ui.components.nextCloudStorageQuotaMb(_cloudStorageQuotaMb.value)
     prefsStore.cloudStorageQuotaMb = next
     _cloudStorageQuotaMb.value = next
     val label = com.example.ui.components.formatQuotaLabel(next)
     _actionMessage.value = "ক্লাউড স্টোরেজ লক্ষ্যমাত্রা: $label"
+  }
+
+  fun updateBackupSchedule(
+    frequency: BackupFrequency = _backupScheduleConfig.value.frequency,
+    networkPolicy: BackupNetworkPolicy = _backupScheduleConfig.value.networkPolicy,
+    requireCharging: Boolean = _backupScheduleConfig.value.requireCharging,
+    requireBatteryNotLow: Boolean = _backupScheduleConfig.value.requireBatteryNotLow,
+  ) {
+    val updated =
+      _backupScheduleConfig.value.copy(
+        frequency = frequency,
+        networkPolicy = networkPolicy,
+        requireCharging = requireCharging,
+        requireBatteryNotLow = requireBatteryNotLow,
+        lastScheduledAtEpochMs = System.currentTimeMillis(),
+      )
+    prefsStore.saveBackupScheduleConfig(updated)
+    _backupScheduleConfig.value = updated
+    PendingUploadSyncScheduler.applySchedule(appContext, updated, replaceExisting = true)
+    _actionMessage.value =
+      if (frequency == BackupFrequency.MANUAL) {
+        "অটো ব্যাকআপ শিডিউল বন্ধ করা হয়েছে (ম্যানুয়াল মোড)"
+      } else {
+        "অটো ব্যাকআপ আপডেট: ${frequency.labelBn} • ${networkPolicy.labelBn} ✓"
+      }
+  }
+
+  fun triggerBackupNowFromSchedule() {
+    PendingUploadSyncScheduler.enqueueImmediateSync(appContext, forceRetry = true)
+    _actionMessage.value =
+      if (PendingCloudUploadManager.isNetworkAvailable(appContext)) {
+        "তাৎক্ষণিক ব্যাকআপ শুরু হয়েছে..."
+      } else {
+        "ইন্টারনেট নেই — সংযোগ এলেই স্বয়ংক্রিয়ভাবে ব্যাকআপ হবে"
+      }
   }
 
   fun seekAudio(positionMs: Int) {
@@ -993,6 +1198,81 @@ class CallSyncViewModel(
     }
   }
 
+  fun downloadRecordingToDevice(
+    recording: CallRecording,
+    onRequestLegacyPicker: ((sourceFile: java.io.File, fileName: String, mimeType: String) -> Unit)? = null,
+  ) {
+    if (_downloadingRecordingId.value != null) return
+    viewModelScope.launch {
+      _downloadingRecordingId.value = recording.id
+      try {
+        var playable =
+          withContext(Dispatchers.IO) {
+            HiddenVaultStorage.resolvePlayableFile(
+              context = appContext,
+              localFilePath = recording.localFilePath,
+              recordingId = recording.id,
+              fileName = recording.fileName,
+            )
+          }
+        if (playable == null && (recording.audioUrl.isNotBlank() || recording.audioChunkCount > 0L)) {
+          val downloadRes = repository.downloadCloudAudioToVault(appContext, currentUserId, recording)
+          playable = downloadRes.getOrNull()
+          if (playable == null) {
+            _actionMessage.value =
+              downloadRes.exceptionOrNull()?.localizedMessage ?: "ক্লাউড থেকে অডিও ডাউনলোড করা যায়নি"
+            return@launch
+          }
+        }
+        if (playable == null || !playable.exists() || playable.length() <= 0L) {
+          _actionMessage.value = "ডাউনলোড করার মতো অডিও ফাইল পাওয়া যায়নি"
+          return@launch
+        }
+        val outcomeRes = AudioShareHelper.saveToDeviceDownloads(appContext, playable, recording)
+        outcomeRes
+          .onSuccess { outcome ->
+            when (outcome) {
+              is AudioShareHelper.DownloadOutcome.SavedToDownloads -> {
+                _actionMessage.value =
+                  "${outcome.folderLabel} ফোল্ডারে সেভ হয়েছে: ${outcome.fileName} ✓"
+              }
+              is AudioShareHelper.DownloadOutcome.NeedsDocumentPicker -> {
+                if (onRequestLegacyPicker != null) {
+                  onRequestLegacyPicker(outcome.sourceFile, outcome.fileName, outcome.mimeType)
+                } else {
+                  _actionMessage.value = "এই ফোনে ফাইল সেভ লোকেশন নির্বাচন করা সম্ভব হয়নি"
+                }
+              }
+            }
+          }
+          .onFailure { err ->
+            _actionMessage.value =
+              "অডিও ডাউনলোড ব্যর্থ: ${err.localizedMessage ?: "ত্রুটি"}"
+          }
+      } catch (e: Exception) {
+        _actionMessage.value = "অডিও ডাউনলোড করতে সমস্যা হয়েছে: ${e.localizedMessage ?: "ত্রুটি"}"
+      } finally {
+        _downloadingRecordingId.value = null
+      }
+    }
+  }
+
+  fun finishLegacyAudioDownload(
+    sourceFile: java.io.File,
+    targetUri: android.net.Uri,
+    displayName: String,
+  ) {
+    viewModelScope.launch {
+      AudioShareHelper.copyFileToUri(appContext, sourceFile, targetUri)
+        .onSuccess {
+          _actionMessage.value = "অডিও সেভ হয়েছে: $displayName ✓"
+        }
+        .onFailure { err ->
+          _actionMessage.value = "অডিও সেভ ব্যর্থ: ${err.localizedMessage ?: "ত্রুটি"}"
+        }
+    }
+  }
+
   fun exportCsvReport(
     activityContext: Context,
     recordings: List<CallRecording>,
@@ -1026,6 +1306,140 @@ class CallSyncViewModel(
         }
       } catch (e: Exception) {
         _actionMessage.value = "CSV রিপোর্ট তৈরি ব্যর্থ: ${e.localizedMessage ?: "ত্রুটি"}"
+      } finally {
+        _isExportingCsv.value = false
+      }
+    }
+  }
+
+  private fun generateBackupPayload(
+    format: BackupExportFormat,
+    recordings: List<CallRecording>,
+    scopeKey: String,
+    useBengaliCsvHeaders: Boolean,
+    deviceNameResolver: (CallRecording) -> String,
+  ): String {
+    val starredSnapshot = _starredIds.value
+    return when (format) {
+      BackupExportFormat.CSV ->
+        if (useBengaliCsvHeaders) {
+          CsvReportExporter.buildCsvContent(recordings, deviceNameResolver, starredSnapshot)
+        } else {
+          buildRecordingsCsv(recordings, deviceNameResolver, starredSnapshot)
+        }
+      BackupExportFormat.JSON ->
+        buildRecordingsJson(
+          recordings = recordings,
+          resolveDeviceLabel = deviceNameResolver,
+          starredIds = starredSnapshot,
+          scope = scopeKey,
+        )
+      BackupExportFormat.EXCEL ->
+        buildRecordingsExcelXml(recordings, deviceNameResolver)
+    }
+  }
+
+  fun exportBackupToUri(
+    destinationUri: Uri,
+    format: BackupExportFormat,
+    scopeKey: String,
+    scopeLabelBn: String,
+    recordings: List<CallRecording>,
+    useBengaliCsvHeaders: Boolean = true,
+    deviceNameResolver: (CallRecording) -> String = { it.deviceName },
+  ) {
+    if (_isExportingCsv.value) return
+    if (recordings.isEmpty()) {
+      _actionMessage.value = "এক্সপোর্ট করার মতো কোনো কল রেকর্ডিং নেই"
+      return
+    }
+    viewModelScope.launch {
+      _isExportingCsv.value = true
+      try {
+        val payload =
+          withContext(Dispatchers.Default) {
+            generateBackupPayload(
+              format = format,
+              recordings = recordings,
+              scopeKey = scopeKey,
+              useBengaliCsvHeaders = useBengaliCsvHeaders,
+              deviceNameResolver = deviceNameResolver,
+            )
+          }
+        val res = CsvReportExporter.writeBackupToUri(appContext, destinationUri, payload)
+        if (res.isSuccess) {
+          val sizeText = formatFileSize(res.getOrDefault(0L))
+          _actionMessage.value =
+            "${scopeLabelBn} (${recordings.size}টি) ${format.labelBn} ব্যাকআপ সেভ হয়েছে ($sizeText) ✓"
+        } else {
+          _actionMessage.value =
+            "${format.labelBn} ব্যাকআপ সেভ ব্যর্থ: ${res.exceptionOrNull()?.localizedMessage ?: "ত্রুটি"}"
+        }
+      } catch (e: CancellationException) {
+        throw e
+      } catch (e: Exception) {
+        _actionMessage.value =
+          "${format.labelBn} ব্যাকআপ তৈরি ব্যর্থ: ${e.localizedMessage ?: "ত্রুটি"}"
+      } finally {
+        _isExportingCsv.value = false
+      }
+    }
+  }
+
+  fun shareBackupFile(
+    activityContext: Context,
+    format: BackupExportFormat,
+    scopeKey: String,
+    scopeLabelBn: String,
+    recordings: List<CallRecording>,
+    useBengaliCsvHeaders: Boolean = true,
+    deviceNameResolver: (CallRecording) -> String = { it.deviceName },
+  ) {
+    if (_isExportingCsv.value) return
+    if (recordings.isEmpty()) {
+      _actionMessage.value = "শেয়ার করার মতো কোনো কল রেকর্ডিং নেই"
+      return
+    }
+    viewModelScope.launch {
+      _isExportingCsv.value = true
+      try {
+        val payload =
+          withContext(Dispatchers.Default) {
+            generateBackupPayload(
+              format = format,
+              recordings = recordings,
+              scopeKey = scopeKey,
+              useBengaliCsvHeaders = useBengaliCsvHeaders,
+              deviceNameResolver = deviceNameResolver,
+            )
+          }
+        val fileName =
+          buildBackupFileName(
+            scopeKey = "$scopeKey-backup",
+            extension = format.extension,
+          )
+        val file = CsvReportExporter.writeBackupFile(appContext, fileName, payload)
+        val res =
+          CsvReportExporter.launchBackupShareChooser(
+            activityContext = activityContext,
+            backupFile = file,
+            format = format,
+            recordCount = recordings.size,
+            scopeLabelBn = scopeLabelBn,
+          )
+        if (res.isFailure) {
+          _actionMessage.value =
+            "${format.labelBn} শেয়ার স্ক্রিন খোলা যায়নি: ${res.exceptionOrNull()?.localizedMessage ?: "ত্রুটি"}"
+        } else {
+          val sizeText = formatFileSize(file.length())
+          _actionMessage.value =
+            "${scopeLabelBn} (${recordings.size}টি) ${format.labelBn} ব্যাকআপ প্রস্তুত ($sizeText) ✓"
+        }
+      } catch (e: CancellationException) {
+        throw e
+      } catch (e: Exception) {
+        _actionMessage.value =
+          "${format.labelBn} ব্যাকআপ শেয়ার ব্যর্থ: ${e.localizedMessage ?: "ত্রুটি"}"
       } finally {
         _isExportingCsv.value = false
       }
@@ -1106,7 +1520,9 @@ class CallSyncViewModel(
 
   fun retryAllPendingUploads(recordings: List<CallRecording>) {
     if (!PendingCloudUploadManager.isNetworkAvailable(appContext)) {
-      _actionMessage.value = "ইন্টারনেট নেই — Wi-Fi বা মোবাইল ডাটা চালু হলে আবার রিট্রাই করুন"
+      PendingUploadSyncScheduler.enqueueImmediateSync(appContext, forceRetry = true)
+      PendingUploadSyncScheduler.ensurePeriodicSync(appContext)
+      _actionMessage.value = "ইন্টারনেট নেই — Wi-Fi বা মোবাইল ডাটা চালু হলেই WorkManager অটো সিঙ্ক করবে"
       return
     }
     viewModelScope.launch {
@@ -1142,7 +1558,9 @@ class CallSyncViewModel(
 
   fun retryFailedUploads(recordings: List<CallRecording>) {
     if (!PendingCloudUploadManager.isNetworkAvailable(appContext)) {
-      _actionMessage.value = "ইন্টারনেট নেই — Wi-Fi বা মোবাইল ডাটা চালু হলে আবার চেষ্টা করুন"
+      PendingUploadSyncScheduler.enqueueImmediateSync(appContext, forceRetry = true)
+      PendingUploadSyncScheduler.ensurePeriodicSync(appContext)
+      _actionMessage.value = "ইন্টারনেট নেই — Wi-Fi বা মোবাইল ডাটা চালু হলেই WorkManager অটো সিঙ্ক করবে"
       return
     }
     viewModelScope.launch {
@@ -1685,43 +2103,118 @@ class CallSyncViewModel(
   }
 
   fun batchDeleteRecordings(recordings: List<CallRecording>) {
-    if (recordings.isEmpty()) return
+    if (recordings.isEmpty() || _isBatchDeleting.value) return
     val deletedIdSet = recordings.map { it.id }.toSet()
     if (playbackState.value.activeRecordingId in deletedIdSet) {
       playbackManager.stop()
     }
+    _isBatchDeleting.value = true
     viewModelScope.launch {
-      val remoteIds = mutableListOf<String>()
-      recordings.forEach { rec ->
-        val wasQueued = PendingCloudUploadManager.removeByRecordingId(appContext, rec.id)
-        deleteLocalHiddenCopies(rec)
-        _starredIds.value = prefsStore.removeStarredRecording(currentUserId, rec.id)
-        if (!wasQueued) remoteIds += rec.id
+      try {
+        val remoteIds = mutableListOf<String>()
+        var freedBytes = 0L
+        withContext(Dispatchers.IO) {
+          recordings.forEach { rec ->
+            val wasQueued = PendingCloudUploadManager.removeByRecordingId(appContext, rec.id)
+            freedBytes += deleteLocalHiddenCopies(rec)
+            prefsStore.removeStarredRecording(currentUserId, rec.id)
+            if (!wasQueued) synchronized(remoteIds) { remoteIds += rec.id }
+          }
+        }
+        _starredIds.value = prefsStore.getStarredRecordingIds(currentUserId)
+        val totalChunks = recordings.sumOf { it.audioChunkCount.coerceAtLeast(0L) }
+        val freedLabel =
+          if (freedBytes > 0L) " • ${com.example.ui.screens.formatFileSize(freedBytes)} লোকাল ফাঁকা"
+          else ""
+        if (remoteIds.isEmpty()) {
+          _actionMessage.value = "${recordings.size}টি রেকর্ডিং মুছে ফেলা হয়েছে$freedLabel"
+          refreshStorageSummary()
+          return@launch
+        }
+        val result = repository.batchDeleteRecordings(currentUserId, remoteIds)
+        _actionMessage.value =
+          if (result.isSuccess) {
+            val chunkNote = if (totalChunks > 0L) " ($totalChunks চ্যাঙ্কসহ)" else ""
+            "${recordings.size}টি রেকর্ডিং মুছে ফেলা হয়েছে$chunkNote$freedLabel"
+          } else {
+            describeFirestoreErrorBn(result.exceptionOrNull())
+          }
+        refreshStorageSummary()
+      } finally {
+        _isBatchDeleting.value = false
       }
-      if (remoteIds.isEmpty()) {
-        _actionMessage.value = "${recordings.size}টি রেকর্ডিং মুছে ফেলা হয়েছে"
-        return@launch
-      }
-      val result = repository.batchDeleteRecordings(currentUserId, remoteIds)
-      _actionMessage.value =
-        if (result.isSuccess) "${recordings.size}টি রেকর্ডিং মুছে ফেলা হয়েছে"
-        else result.exceptionOrNull()?.localizedMessage ?: "ব্যাচ ডিলিট সম্পন্ন করা যায়নি"
     }
   }
 
-  private fun deleteLocalHiddenCopies(recording: CallRecording) {
-    try {
-      if (recording.localFilePath.isNotBlank()) {
-        File(recording.localFilePath).delete()
+  fun batchDeleteLocalCopiesOnly(recordings: List<CallRecording>) {
+    val cloudSafeTargets = recordings.filter { it.hasCloudAudio() }
+    if (cloudSafeTargets.isEmpty()) {
+      _actionMessage.value = "সিলেক্টেড কলগুলোর ক্লাউড ব্যাকআপ নেই — স্থায়ীভাবে মুছতে মূল ডিলিট ব্যবহার করুন"
+      return
+    }
+    if (playbackState.value.activeRecordingId in cloudSafeTargets.map { it.id }.toSet()) {
+      playbackManager.stop()
+    }
+    _isBatchDeleting.value = true
+    viewModelScope.launch {
+      try {
+        val (deletedFilesCount, freedBytes) =
+          withContext(Dispatchers.IO) {
+            var count = 0
+            var bytes = 0L
+            for (rec in cloudSafeTargets) {
+              val freed = deleteLocalHiddenCopies(rec)
+              if (freed > 0L) {
+                count += 1
+                bytes += freed
+              }
+            }
+            count to bytes
+          }
+        val skippedUnsynced = recordings.size - cloudSafeTargets.size
+        val skipNote = if (skippedUnsynced > 0) " (${skippedUnsynced}টি আনসিঙ্কড নিরাপদ রাখা হয়েছে)" else ""
+        _actionMessage.value =
+          if (deletedFilesCount > 0) {
+            "${deletedFilesCount}টি লোকাল অডিও কপি মুছে ${com.example.ui.screens.formatFileSize(freedBytes)} ফাঁকা হয়েছে (ক্লাউডে সুরক্ষিত)$skipNote ✓"
+          } else {
+            "সিলেক্টেড সিঙ্কড কলগুলোর কোনো লোকাল কপি পাওয়া যায়নি$skipNote"
+          }
+        refreshStorageSummary()
+      } finally {
+        _isBatchDeleting.value = false
       }
+    }
+  }
+
+  private fun deleteLocalHiddenCopies(recording: CallRecording): Long {
+    var freed = 0L
+    val handled = HashSet<String>()
+    fun safeDeleteFile(file: File?) {
+      if (file == null) return
+      try {
+        val key = try { file.canonicalPath } catch (_: Exception) { file.absolutePath }
+        if (!handled.add(key)) return
+        if (file.exists() && file.isFile) {
+          val len = file.length()
+          if (file.delete()) freed += len
+        }
+      } catch (_: Exception) {}
+    }
+    if (recording.localFilePath.isNotBlank()) {
+      safeDeleteFile(File(recording.localFilePath))
+    }
+    safeDeleteFile(
       HiddenVaultStorage.resolvePlayableFile(
         context = appContext,
         localFilePath = recording.localFilePath,
         recordingId = recording.id,
         fileName = recording.fileName,
-      )?.delete()
-      HiddenVaultStorage.createCloudCacheVaultFile(appContext, recording.id, recording.fileName).delete()
-    } catch (_: Exception) {}
+      )
+    )
+    safeDeleteFile(
+      HiddenVaultStorage.createCloudCacheVaultFile(appContext, recording.id, recording.fileName)
+    )
+    return freed
   }
 
   fun saveWebhookSettings(
@@ -1883,6 +2376,72 @@ class CallSyncViewModel(
         _actionMessage.value = "Firebase যাচাই ব্যর্থ: $reason"
       } finally {
         _isVerifyingSyncHealth.value = false
+      }
+    }
+  }
+
+  fun runFirestoreDiagnosticsProbe() {
+    if (_firestoreDiagnostics.value.isProbing) return
+    viewModelScope.launch {
+      if (!PendingCloudUploadManager.isNetworkAvailable(appContext)) {
+        _firestoreDiagnostics.value =
+          _firestoreDiagnostics.value.copy(
+            isProbing = false,
+            lastProbeEpochMs = System.currentTimeMillis(),
+            lastProbeOk = false,
+            lastProbeErrorCode = "OFFLINE",
+            lastProbeMessage = "ফোন এখন অফলাইন — ইন্টারনেট চালু করে আবার যাচাই করুন",
+          )
+        _actionMessage.value = "ফোন এখন অফলাইন — ইন্টারনেট চালু করে আবার যাচাই করুন"
+        return@launch
+      }
+      val currentReport = _firestoreDiagnostics.value.indexReport
+      _firestoreDiagnostics.value = _firestoreDiagnostics.value.copy(isProbing = true)
+      val result = repository.probeFirestoreHealth(currentUserId)
+      _firestoreDiagnostics.value = result.copy(indexReport = currentReport)
+      if (result.lastProbeOk == true) {
+        PendingCloudUploadManager.recordSuccessfulSync(appContext)
+      }
+      result.lastProbeMessage?.let { msg ->
+        _actionMessage.value = msg
+      }
+    }
+  }
+
+  fun runCompositeIndexVerification(showToast: Boolean = true) {
+    if (_firestoreDiagnostics.value.indexReport.isVerifying) return
+    viewModelScope.launch {
+      if (!PendingCloudUploadManager.isNetworkAvailable(appContext)) {
+        if (showToast) {
+          _actionMessage.value = "ফোন এখন অফলাইন — ইনডেক্স যাচাইয়ের জন্য ইন্টারনেট চালু করুন"
+        }
+        return@launch
+      }
+      _firestoreDiagnostics.update { state ->
+        state.copy(indexReport = state.indexReport.copy(isVerifying = true))
+      }
+      try {
+        val report = repository.verifyCompositeIndexes(currentUserId, currentDeviceId)
+        _firestoreDiagnostics.update { it.copy(indexReport = report) }
+        if (showToast) {
+          report.summaryMessageBn?.let { _actionMessage.value = it }
+        }
+      } catch (ce: CancellationException) {
+        throw ce
+      } catch (e: Exception) {
+        val msg = describeFirestoreErrorBn(e)
+        _firestoreDiagnostics.update { state ->
+          state.copy(
+            indexReport =
+              state.indexReport.copy(
+                isVerifying = false,
+                summaryMessageBn = "ইনডেক্স যাচাই ব্যর্থ: $msg",
+              )
+          )
+        }
+        if (showToast) {
+          _actionMessage.value = "ইনডেক্স যাচাই ব্যর্থ: $msg"
+        }
       }
     }
   }

@@ -2,7 +2,8 @@
   "firestore": [
     {
       "database": "ai-studio-android-callsync-42d224c1-b0aa-4ba6-9d2d-cae721783cfe",
-      "rules": "firestore.rules"
+      "rules": "firestore.rules",
+      "indexes": "firestore.indexes.json"
     }
   ],
   "emulators": {

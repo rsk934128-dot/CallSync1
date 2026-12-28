@@ -227,8 +227,14 @@ fun SyncQueueControlBar(
                   overflow = TextOverflow.Ellipsis,
                 )
                 if (isFlushing) {
+                  val detailText =
+                    if (flushProgress.phaseLabel.isNotBlank()) {
+                      "${flushProgress.phaseLabel} • ${flushProgress.currentFileName}"
+                    } else {
+                      flushProgress.currentFileName
+                    }
                   Text(
-                    text = flushProgress.currentFileName,
+                    text = detailText,
                     style = MaterialTheme.typography.labelSmall,
                     color = CyanSecondary,
                     maxLines = 1,

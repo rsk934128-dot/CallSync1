@@ -136,13 +136,19 @@ internal fun formatExportDuration(seconds: Long): String {
 internal fun buildRecordingsCsv(
   recordings: List<CallRecording>,
   resolveDeviceLabel: (CallRecording) -> String = { it.deviceName },
+  starredIds: Set<String> = emptySet(),
 ): String {
+  val formulaPrefixes = charArrayOf('=', '+', '-', '@', '\t', '\r')
   fun esc(v: String): String {
-    return if (v.contains(',') || v.contains('"') || v.contains('\n') || v.contains('\r')) {
-      "\"${v.replace("\"", "\"\"")}\""
-    } else {
-      v
-    }
+    val normalized = v.replace("\r\n", " ").replace('\n', ' ').replace('\r', ' ')
+    val trimmedStart = normalized.trimStart()
+    val safe =
+      if (trimmedStart.isNotEmpty() && trimmedStart[0] in formulaPrefixes) {
+        "'$normalized"
+      } else {
+        normalized
+      }
+    return "\"${safe.replace("\"", "\"\"")}\""
   }
   val isoFmt =
     SimpleDateFormat("yyyy-MM-dd'T'HH:mm:ss'Z'", Locale.US).apply {
@@ -164,6 +170,7 @@ internal fun buildRecordingsCsv(
         "fileName",
         "notes",
         "tags",
+        "isStarred",
         "uploadStatus",
         "audioAvailable",
         "audioUrl",
@@ -183,6 +190,7 @@ internal fun buildRecordingsCsv(
       val updatedIso = updatedDate?.let { isoFmt.format(it) } ?: ""
       val dateTimeLocal = createdDate?.let { localFmt.format(it) } ?: ""
       val hasAudio = rec.audioUrl.isNotBlank() || rec.audioChunkCount > 0L
+      val isStarred = rec.id in starredIds
       listOf(
           rec.id,
           dateTimeLocal,
@@ -197,6 +205,7 @@ internal fun buildRecordingsCsv(
           rec.fileName,
           rec.notes,
           rec.tags.joinToString("; "),
+          if (isStarred) "Yes" else "No",
           rec.uploadStatus,
           if (hasAudio) "Yes" else "No",
           rec.audioUrl,
@@ -395,29 +404,115 @@ $summaryRowsXml
 </Workbook>"""
 }
 
-internal fun buildRecordingsJson(recordings: List<CallRecording>): String {
-  val isoFmt = SimpleDateFormat("yyyy-MM-dd'T'HH:mm:ss'Z'", Locale.US)
+internal fun buildRecordingsJson(
+  recordings: List<CallRecording>,
+  resolveDeviceLabel: (CallRecording) -> String = { it.deviceName },
+  starredIds: Set<String> = emptySet(),
+  scope: String = "selected",
+): String {
+  val isoFmt =
+    SimpleDateFormat("yyyy-MM-dd'T'HH:mm:ss'Z'", Locale.US).apply {
+      timeZone = TimeZone.getTimeZone("UTC")
+    }
+  val localFmt = SimpleDateFormat("yyyy-MM-dd hh:mm a", Locale.US)
   val items = JSONArray()
+
+  var incomingCount = 0
+  var outgoingCount = 0
+  var manualCount = 0
+  var starredCount = 0
+  var uploadedCount = 0
+  var pendingCount = 0
+  var failedCount = 0
+  var audioReadyCount = 0
+  var totalDurationSec = 0L
+  var totalSizeBytes = 0L
+
   for (rec in recordings) {
+    val direction = CallDirection.safeValueOf(rec.callDirection)
+    when (direction) {
+      CallDirection.INCOMING -> incomingCount += 1
+      CallDirection.OUTGOING -> outgoingCount += 1
+      CallDirection.MANUAL -> manualCount += 1
+    }
+    val status = UploadStatus.safeValueOf(rec.uploadStatus)
+    when (status) {
+      UploadStatus.UPLOADED -> uploadedCount += 1
+      UploadStatus.UPLOADING, UploadStatus.PENDING -> pendingCount += 1
+      UploadStatus.FAILED -> failedCount += 1
+    }
+    val isStarred = rec.id in starredIds
+    if (isStarred) starredCount += 1
+    val hasAudio = rec.audioUrl.isNotBlank() || rec.audioChunkCount > 0L
+    if (hasAudio) audioReadyCount += 1
+    val durSec = rec.durationSeconds.coerceAtLeast(0L)
+    val sizeBytes = rec.fileSizeBytes.coerceAtLeast(0L)
+    totalDurationSec += durSec
+    totalSizeBytes += sizeBytes
+
+    val createdDate = rec.createdAt?.toDate()
+    val updatedDate = rec.updatedAt?.toDate()
+
     val obj = JSONObject()
     obj.put("id", rec.id)
     obj.put("phoneNumber", rec.phoneNumber)
     obj.put("contactName", rec.contactName)
     obj.put("callDirection", rec.callDirection)
-    obj.put("durationSeconds", rec.durationSeconds)
-    obj.put("fileSizeBytes", rec.fileSizeBytes)
+    obj.put("deviceId", rec.deviceId)
+    obj.put("deviceName", resolveDeviceLabel(rec))
+    obj.put("durationSeconds", durSec)
+    obj.put("durationFormatted", formatExportDuration(durSec))
+    obj.put("fileSizeBytes", sizeBytes)
     obj.put("fileName", rec.fileName)
     obj.put("notes", rec.notes)
     obj.put("tags", JSONArray(rec.tags))
+    obj.put("isStarred", isStarred)
     obj.put("uploadStatus", rec.uploadStatus)
+    obj.put("audioAvailable", hasAudio)
     obj.put("audioUrl", rec.audioUrl)
-    obj.put("audioChunkCount", rec.audioChunkCount)
-    obj.put("createdAt", rec.createdAt?.toDate()?.let { isoFmt.format(it) } ?: "")
+    obj.put("audioChunkCount", rec.audioChunkCount.coerceAtLeast(0L))
+    obj.put("audioMimeType", rec.audioMimeType)
+    obj.put("webhookEndpoint", rec.webhookEndpoint)
+    obj.put("httpResponseCode", rec.httpResponseCode.coerceAtLeast(0L))
+    obj.put("dateTimeLocal", createdDate?.let { localFmt.format(it) } ?: "")
+    obj.put("createdAt", createdDate?.let { isoFmt.format(it) } ?: "")
+    obj.put("updatedAt", updatedDate?.let { isoFmt.format(it) } ?: "")
     items.put(obj)
   }
+
+  val summary =
+    JSONObject().apply {
+      put("totalCalls", recordings.size)
+      put("incomingCalls", incomingCount)
+      put("outgoingCalls", outgoingCount)
+      put("manualCalls", manualCount)
+      put("starredCalls", starredCount)
+      put("uploadedCalls", uploadedCount)
+      put("pendingCalls", pendingCount)
+      put("failedCalls", failedCount)
+      put("audioReadyCalls", audioReadyCount)
+      put("totalDurationSeconds", totalDurationSec)
+      put("totalDurationFormatted", formatExportDuration(totalDurationSec))
+      put("totalSizeBytes", totalSizeBytes)
+    }
+
   val root = JSONObject()
+  root.put("schemaVersion", 2)
+  root.put("app", "CallSync")
+  root.put("scope", scope)
   root.put("exportedAt", isoFmt.format(Date()))
   root.put("exportedCount", recordings.size)
+  root.put("summary", summary)
   root.put("recordings", items)
   return root.toString(2)
+}
+
+internal fun buildBackupFileName(
+  scopeKey: String,
+  extension: String,
+  now: Date = Date(),
+): String {
+  val stamp = SimpleDateFormat("yyyy-MM-dd_HHmmss", Locale.US).format(now)
+  val cleanScope = scopeKey.lowercase(Locale.US).replace(Regex("[^a-z0-9_-]"), "-")
+  return "callsync-$cleanScope-$stamp.$extension"
 }

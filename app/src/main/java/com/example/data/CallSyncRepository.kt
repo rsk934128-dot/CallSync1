@@ -19,7 +19,6 @@ import com.google.firebase.firestore.DocumentSnapshot
 import com.google.firebase.firestore.FieldValue
 import com.google.firebase.firestore.FirebaseFirestore
 import com.google.firebase.firestore.FirebaseFirestoreException
-import com.google.firebase.firestore.MetadataChanges
 import com.google.firebase.firestore.Query
 import com.google.firebase.firestore.Source
 import com.google.firebase.firestore.snapshots
@@ -30,6 +29,7 @@ import java.io.FileInputStream
 import java.io.FileOutputStream
 import java.net.HttpURLConnection
 import java.net.URL
+import java.util.Date
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.Flow
@@ -304,18 +304,96 @@ class CallSyncRepository(
     val uid = requireUserId()
     check(uid == userId) { "Signed-in user mismatch" }
     val path = "users/$userId/recordings"
-    emitAll(
-      db.collection("users")
-        .document(userId)
-        .collection("recordings")
-        .snapshots(MetadataChanges.INCLUDE)
-        .map { snapshot ->
-          snapshot
-            .toObjects(
+    val col = db.collection("users").document(userId).collection("recordings")
+    val indexedQuery =
+      col.orderBy("createdAt", Query.Direction.DESCENDING).limit(RECORDINGS_SYNC_LIMIT)
+    val fallbackQuery = col.limit(RECORDINGS_SYNC_LIMIT)
+
+    fun mapSorted(docs: List<CallRecording>): List<CallRecording> =
+      docs.sortedByDescending { it.createdAt ?: Timestamp(0, 0) }
+
+    val primaryFlow =
+      if (FirestoreIndexVerifier.shouldUseFallback(FirestoreIndexVerifier.KEY_RECORDINGS_TIMELINE)) {
+        fallbackQuery.snapshots().map { snapshot ->
+          mapSorted(
+            snapshot.toObjects(
               CallRecording::class.java,
               DocumentSnapshot.ServerTimestampBehavior.ESTIMATE,
             )
-            .sortedByDescending { it.createdAt ?: Timestamp(0, 0) }
+          )
+        }
+      } else {
+        indexedQuery
+          .snapshots()
+          .map { snapshot ->
+            snapshot.toObjects(
+              CallRecording::class.java,
+              DocumentSnapshot.ServerTimestampBehavior.ESTIMATE,
+            )
+          }
+          .catch { error ->
+            if (FirestoreIndexVerifier.isMissingIndexError(error)) {
+              FirestoreIndexVerifier.markFallbackRequired(
+                FirestoreIndexVerifier.KEY_RECORDINGS_TIMELINE,
+                error.message,
+              )
+              emitAll(
+                fallbackQuery.snapshots().map { snapshot ->
+                  mapSorted(
+                    snapshot.toObjects(
+                      CallRecording::class.java,
+                      DocumentSnapshot.ServerTimestampBehavior.ESTIMATE,
+                    )
+                  )
+                }
+              )
+            } else {
+              throw error
+            }
+          }
+      }
+
+    emitAll(
+      primaryFlow.catch { error ->
+        logListenerError(error, OperationType.LIST, path, userId)
+        throw error
+      }
+    )
+  }
+
+  /**
+   * Streams call records within an inclusive local-epoch date window directly from Firestore
+   * using the automatically indexed single `createdAt` field (no composite index required).
+   */
+  fun observeRecordingsByDateRange(
+    userId: String,
+    startEpochMs: Long?,
+    endEpochMs: Long?,
+    limitCount: Long = RECORDINGS_SYNC_LIMIT,
+  ): Flow<List<CallRecording>> = flow {
+    val uid = requireUserId()
+    check(uid == userId) { "Signed-in user mismatch" }
+    val path = "users/$userId/recordings"
+    var query: Query = db.collection("users").document(userId).collection("recordings")
+    if (startEpochMs != null) {
+      query = query.whereGreaterThanOrEqualTo("createdAt", Timestamp(Date(startEpochMs)))
+    }
+    if (endEpochMs != null) {
+      query = query.whereLessThanOrEqualTo("createdAt", Timestamp(Date(endEpochMs)))
+    }
+    val boundedQuery =
+      query
+        .orderBy("createdAt", Query.Direction.DESCENDING)
+        .limit(limitCount.coerceIn(1L, RECORDINGS_SYNC_LIMIT))
+
+    emitAll(
+      boundedQuery
+        .snapshots()
+        .map { snapshot ->
+          snapshot.toObjects(
+            CallRecording::class.java,
+            DocumentSnapshot.ServerTimestampBehavior.ESTIMATE,
+          )
         }
         .catch { error ->
           logListenerError(error, OperationType.LIST, path, userId)
@@ -328,6 +406,7 @@ class CallSyncRepository(
     userId: String,
     recording: CallRecording,
     preferredRecordingId: String = "",
+    checkExistingOnServer: Boolean = false,
   ): Result<String> {
     var docPath = "users/$userId/recordings"
     return try {
@@ -342,32 +421,36 @@ class CallSyncRepository(
       docPath = docRef.path
 
       if (cleanPreferred != null) {
-        val existingServer =
+        val cachedDoc =
           try {
-            withTimeoutOrNull(12_000L) {
-              docRef.get(Source.SERVER).await()
-            }
-          } catch (e: CancellationException) {
-            throw e
-          } catch (e: FirebaseFirestoreException) {
-            if (
-              e.code == FirebaseFirestoreException.Code.PERMISSION_DENIED ||
-                e.code == FirebaseFirestoreException.Code.UNAUTHENTICATED
-            ) {
-              throw e
-            }
-            Log.w("CallSyncRepository", "Server existence check failed for $docPath: ${e.message}")
+            docRef.get(Source.CACHE).await()
+          } catch (_: Exception) {
             null
           }
-        val existing =
-          existingServer
-            ?: try {
-              docRef.get(Source.CACHE).await()
-            } catch (_: Exception) {
+        if (cachedDoc != null && cachedDoc.exists()) {
+          return Result.success(docRef.id)
+        }
+        if (checkExistingOnServer) {
+          val existingServer =
+            try {
+              withTimeoutOrNull(18_000L) {
+                docRef.get(Source.SERVER).await()
+              }
+            } catch (e: CancellationException) {
+              throw e
+            } catch (e: FirebaseFirestoreException) {
+              if (
+                e.code == FirebaseFirestoreException.Code.PERMISSION_DENIED ||
+                  e.code == FirebaseFirestoreException.Code.UNAUTHENTICATED
+              ) {
+                throw e
+              }
+              Log.w("CallSyncRepository", "Server existence check failed for $docPath: ${e.message}")
               null
             }
-        if (existing != null && existing.exists()) {
-          return Result.success(docRef.id)
+          if (existingServer != null && existingServer.exists()) {
+            return Result.success(docRef.id)
+          }
         }
       }
 
@@ -403,7 +486,25 @@ class CallSyncRepository(
           "createdAt" to FieldValue.serverTimestamp(),
           "updatedAt" to FieldValue.serverTimestamp(),
         )
-      docRef.set(payload).await()
+      try {
+        withTimeout(45_000L) {
+          docRef.set(payload).await()
+        }
+      } catch (setErr: FirebaseFirestoreException) {
+        if (cleanPreferred != null && setErr.code == FirebaseFirestoreException.Code.PERMISSION_DENIED) {
+          // A previous timed-out create may have succeeded; allow update rule rejects changing createdAt.
+          val serverCheck =
+            try {
+              withTimeoutOrNull(15_000L) { docRef.get(Source.SERVER).await() }
+            } catch (_: Exception) {
+              null
+            }
+          if (serverCheck != null && serverCheck.exists()) {
+            return Result.success(docRef.id)
+          }
+        }
+        throw setErr
+      }
       Result.success(docRef.id)
     } catch (e: CancellationException) {
       throw e
@@ -614,12 +715,35 @@ class CallSyncRepository(
           emptyList()
         } else {
           try {
+            val chunksQuery =
+              if (FirestoreIndexVerifier.shouldUseFallback(FirestoreIndexVerifier.KEY_AUDIO_CHUNKS_ORDER)) {
+                recRef.collection("audio_chunks").limit(MAX_AUDIO_CHUNKS_LIMIT)
+              } else {
+                recRef
+                  .collection("audio_chunks")
+                  .orderBy("chunkIndex", Query.Direction.ASCENDING)
+                  .limit(MAX_AUDIO_CHUNKS_LIMIT)
+              }
             withTimeoutOrNull(20_000L) {
-              recRef.collection("audio_chunks").get(Source.SERVER).await().documents
+              chunksQuery.get(Source.SERVER).await().documents
             }.orEmpty()
           } catch (listErr: Exception) {
-            Log.w("CallSyncRepository", "Could not list existing audio chunks for $recordingId: ${listErr.message}")
-            emptyList()
+            if (FirestoreIndexVerifier.isMissingIndexError(listErr)) {
+              FirestoreIndexVerifier.markFallbackRequired(
+                FirestoreIndexVerifier.KEY_AUDIO_CHUNKS_ORDER,
+                listErr.message,
+              )
+              try {
+                withTimeoutOrNull(15_000L) {
+                  recRef.collection("audio_chunks").limit(MAX_AUDIO_CHUNKS_LIMIT).get(Source.SERVER).await().documents
+                }.orEmpty()
+              } catch (_: Exception) {
+                emptyList()
+              }
+            } else {
+              Log.w("CallSyncRepository", "Could not list existing audio chunks for $recordingId: ${listErr.message}")
+              emptyList()
+            }
           }
         }
 
@@ -749,41 +873,6 @@ class CallSyncRepository(
         return Result.success(targetFile)
       }
 
-      if (recording.audioUrl.isNotBlank()) {
-        val downloaded =
-          withContext(Dispatchers.IO) {
-            try {
-              val conn =
-                (URL(recording.audioUrl).openConnection() as HttpURLConnection).apply {
-                  connectTimeout = 8_000
-                  readTimeout = 15_000
-                  instanceFollowRedirects = true
-                }
-              val code = conn.responseCode
-              val contentType = conn.contentType.orEmpty().lowercase()
-              val isAudioLike =
-                code in 200..299 &&
-                  !contentType.startsWith("text/") &&
-                  !contentType.contains("json")
-              if (!isAudioLike) {
-                conn.disconnect()
-                return@withContext false
-              }
-              conn.inputStream.use { input ->
-                FileOutputStream(targetFile).use { out -> input.copyTo(out) }
-              }
-              conn.disconnect()
-              targetFile.exists() && targetFile.length() > 0L
-            } catch (_: Exception) {
-              targetFile.delete()
-              false
-            }
-          }
-        if (downloaded) {
-          return Result.success(targetFile)
-        }
-      }
-
       val chunksCol =
         db.collection("users")
           .document(userId)
@@ -791,21 +880,96 @@ class CallSyncRepository(
           .document(recording.id)
           .collection("audio_chunks")
 
-      // Prefer Source.SERVER so another device never gets trapped by an empty cached lookup
-      // right after a recording finishes uploading in real time.
+      suspend fun tryDownloadFromHttpUrl(): Boolean {
+        if (recording.audioUrl.isBlank()) return false
+        return withContext(Dispatchers.IO) {
+          try {
+            val conn =
+              (URL(recording.audioUrl).openConnection() as HttpURLConnection).apply {
+                connectTimeout = 8_000
+                readTimeout = 15_000
+                instanceFollowRedirects = true
+              }
+            val code = conn.responseCode
+            val contentType = conn.contentType.orEmpty().lowercase()
+            val isAudioLike =
+              code in 200..299 &&
+                !contentType.startsWith("text/") &&
+                !contentType.contains("json")
+            if (!isAudioLike) {
+              conn.disconnect()
+              return@withContext false
+            }
+            conn.inputStream.use { input ->
+              FileOutputStream(targetFile).use { out -> input.copyTo(out) }
+            }
+            conn.disconnect()
+            targetFile.exists() && targetFile.length() > 0L
+          } catch (_: Exception) {
+            targetFile.delete()
+            false
+          }
+        }
+      }
+
+      // If Firestore chunks are not known to exist yet, try a direct audioUrl first.
+      if (recording.audioChunkCount <= 0L && tryDownloadFromHttpUrl()) {
+        return Result.success(targetFile)
+      }
+
+      // Prefer Source.SERVER with bounded timeouts so another device never gets trapped
+      // by an empty cached lookup or hangs indefinitely on a slow VPN/network.
+      var serverChunkError: Exception? = null
+      val orderedChunksQuery =
+        if (FirestoreIndexVerifier.shouldUseFallback(FirestoreIndexVerifier.KEY_AUDIO_CHUNKS_ORDER)) {
+          chunksCol.limit(MAX_AUDIO_CHUNKS_LIMIT)
+        } else {
+          chunksCol.orderBy("chunkIndex", Query.Direction.ASCENDING).limit(MAX_AUDIO_CHUNKS_LIMIT)
+        }
       val rawDocs =
         try {
-          withTimeout(30_000L) { chunksCol.get(Source.SERVER).await().documents }
+          withTimeout(20_000L) { orderedChunksQuery.get(Source.SERVER).await().documents }
         } catch (ce: CancellationException) {
           throw ce
         } catch (serverErr: Exception) {
-          Log.w("CallSyncRepository", "Server chunk fetch failed for ${recording.id}, trying cache: ${serverErr.message}")
-          chunksCol.get().await().documents
+          if (FirestoreIndexVerifier.isMissingIndexError(serverErr)) {
+            FirestoreIndexVerifier.markFallbackRequired(
+              FirestoreIndexVerifier.KEY_AUDIO_CHUNKS_ORDER,
+              serverErr.message,
+            )
+            try {
+              withTimeout(15_000L) { chunksCol.limit(MAX_AUDIO_CHUNKS_LIMIT).get(Source.SERVER).await().documents }
+            } catch (ce: CancellationException) {
+              throw ce
+            } catch (fallbackErr: Exception) {
+              serverChunkError = fallbackErr
+              try {
+                withTimeoutOrNull(8_000L) { chunksCol.limit(MAX_AUDIO_CHUNKS_LIMIT).get(Source.CACHE).await().documents }.orEmpty()
+              } catch (_: Exception) {
+                emptyList()
+              }
+            }
+          } else {
+            serverChunkError = serverErr
+            Log.w("CallSyncRepository", "Server chunk fetch failed for ${recording.id}, trying cache: ${serverErr.message}")
+            try {
+              withTimeoutOrNull(8_000L) { chunksCol.limit(MAX_AUDIO_CHUNKS_LIMIT).get(Source.CACHE).await().documents }.orEmpty()
+            } catch (_: Exception) {
+              emptyList()
+            }
+          }
         }
 
       val chunkDocs = rawDocs.sortedBy { (it.getLong("chunkIndex") ?: 0L) }
 
       if (chunkDocs.isEmpty()) {
+        // Fallback to HTTP audioUrl when chunks were empty/unavailable.
+        if (recording.audioChunkCount > 0L && tryDownloadFromHttpUrl()) {
+          return Result.success(targetFile)
+        }
+        if (serverChunkError != null) {
+          return Result.failure(serverChunkError)
+        }
         val hint =
           if (recording.deviceName.isNotBlank()) {
             "${recording.deviceName} থেকে অডিও এখনো ক্লাউডে আপলোড হয়নি"
@@ -880,8 +1044,11 @@ class CallSyncRepository(
       require(recordingId.isNotBlank()) { "Recording ID required" }
       val recRef =
         db.collection("users").document(userId).collection("recordings").document(recordingId)
-      val chunkDocs = recRef.collection("audio_chunks").get().await()
-      for (doc in chunkDocs.documents) {
+      val chunkDocs =
+        withTimeoutOrNull(15_000L) {
+          recRef.collection("audio_chunks").limit(MAX_AUDIO_CHUNKS_LIMIT).get().await().documents
+        } ?: emptyList()
+      for (doc in chunkDocs) {
         doc.reference.delete().await()
       }
       recRef.delete().await()
@@ -949,8 +1116,11 @@ class CallSyncRepository(
       for (recordingId in recordingIds) {
         if (recordingId.isBlank()) continue
         val recRef = recCol.document(recordingId)
-        val chunkDocs = recRef.collection("audio_chunks").get().await()
-        for (doc in chunkDocs.documents) {
+        val chunkDocs =
+          withTimeoutOrNull(15_000L) {
+            recRef.collection("audio_chunks").limit(MAX_AUDIO_CHUNKS_LIMIT).get().await().documents
+          } ?: emptyList()
+        for (doc in chunkDocs) {
           batch.delete(doc.reference)
           opCount += 1
           if (opCount >= 400) {
@@ -1038,23 +1208,60 @@ class CallSyncRepository(
     val uid = requireUserId()
     check(uid == userId) { "Signed-in user mismatch" }
     val path = "users/$userId/devices"
-    emitAll(
-      db.collection("users")
-        .document(userId)
-        .collection("devices")
-        .snapshots(MetadataChanges.INCLUDE)
-        .map { snapshot ->
-          snapshot
-            .toObjects(
+    val col = db.collection("users").document(userId).collection("devices")
+    val indexedQuery =
+      col.orderBy("lastSeenAt", Query.Direction.DESCENDING).limit(DEVICES_SYNC_LIMIT)
+    val fallbackQuery = col.limit(DEVICES_SYNC_LIMIT)
+
+    fun mapSorted(docs: List<RegisteredDevice>): List<RegisteredDevice> =
+      docs.sortedByDescending { it.lastSeenAt ?: it.updatedAt ?: Timestamp(0, 0) }
+
+    val primaryFlow =
+      if (FirestoreIndexVerifier.shouldUseFallback(FirestoreIndexVerifier.KEY_DEVICES_ACTIVE)) {
+        fallbackQuery.snapshots().map { snapshot ->
+          mapSorted(
+            snapshot.toObjects(
               RegisteredDevice::class.java,
               DocumentSnapshot.ServerTimestampBehavior.ESTIMATE,
             )
-            .sortedByDescending { it.lastSeenAt ?: it.updatedAt ?: Timestamp(0, 0) }
+          )
         }
-        .catch { error ->
-          logListenerError(error, OperationType.LIST, path, userId)
-          throw error
-        }
+      } else {
+        indexedQuery
+          .snapshots()
+          .map { snapshot ->
+            snapshot.toObjects(
+              RegisteredDevice::class.java,
+              DocumentSnapshot.ServerTimestampBehavior.ESTIMATE,
+            )
+          }
+          .catch { error ->
+            if (FirestoreIndexVerifier.isMissingIndexError(error)) {
+              FirestoreIndexVerifier.markFallbackRequired(
+                FirestoreIndexVerifier.KEY_DEVICES_ACTIVE,
+                error.message,
+              )
+              emitAll(
+                fallbackQuery.snapshots().map { snapshot ->
+                  mapSorted(
+                    snapshot.toObjects(
+                      RegisteredDevice::class.java,
+                      DocumentSnapshot.ServerTimestampBehavior.ESTIMATE,
+                    )
+                  )
+                }
+              )
+            } else {
+              throw error
+            }
+          }
+      }
+
+    emitAll(
+      primaryFlow.catch { error ->
+        logListenerError(error, OperationType.LIST, path, userId)
+        throw error
+      }
     )
   }
 
@@ -1299,7 +1506,10 @@ class CallSyncRepository(
     return try {
       val uid = auth.currentUser?.uid ?: return 0
       if (uid != userId) return 0
-      db.collection("users").document(userId).collection("devices").get().await().size()
+      val col = db.collection("users").document(userId).collection("devices").limit(DEVICES_SYNC_LIMIT)
+      withTimeoutOrNull(10_000L) { col.get(Source.SERVER).await().size() }
+        ?: withTimeoutOrNull(4_000L) { col.get(Source.CACHE).await().size() }
+        ?: 0
     } catch (e: CancellationException) {
       throw e
     } catch (_: Exception) {
@@ -1383,4 +1593,72 @@ class CallSyncRepository(
       handleFirestoreError(exceptionToLog, op, path)
     }
   }
+
+  suspend fun probeFirestoreHealth(userId: String): FirestoreDiagnosticsState {
+    val startNs = System.nanoTime()
+    val nowMs = System.currentTimeMillis()
+    val docPath = "users/$userId"
+    return try {
+      val uid = requireUserId()
+      check(uid == userId) { "Signed-in user mismatch" }
+      withTimeout(15_000L) {
+        db.collection("users").document(userId).get(Source.SERVER).await()
+      }
+      val latencyMs = ((System.nanoTime() - startNs) / 1_000_000L).coerceAtLeast(1L)
+      FirestoreDiagnosticsState(
+        isProbing = false,
+        lastProbeLatencyMs = latencyMs,
+        lastProbeEpochMs = nowMs,
+        lastProbeOk = true,
+        lastProbeErrorCode = null,
+        lastProbeMessage = "Firestore সার্ভার সংযোগ স্বাভাবিক (${latencyMs} ms) ✓",
+      )
+    } catch (ce: CancellationException) {
+      throw ce
+    } catch (e: Exception) {
+      val latencyMs = ((System.nanoTime() - startNs) / 1_000_000L).coerceAtLeast(1L)
+      val fsErr =
+        generateSequence(e as Throwable) { it.cause }
+          .filterIsInstance<FirebaseFirestoreException>()
+          .firstOrNull()
+      handleFirestoreError(e, OperationType.GET, docPath)
+      FirestoreDiagnosticsState(
+        isProbing = false,
+        lastProbeLatencyMs = latencyMs,
+        lastProbeEpochMs = nowMs,
+        lastProbeOk = false,
+        lastProbeErrorCode = fsErr?.code?.name ?: e.javaClass.simpleName,
+        lastProbeMessage = describeFirestoreErrorBn(e),
+      )
+    }
+  }
+  suspend fun verifyCompositeIndexes(
+    userId: String,
+    currentDeviceId: String,
+  ): FirestoreIndexVerificationReport {
+    val uid = requireUserId()
+    check(uid == userId) { "Signed-in user mismatch" }
+    return FirestoreIndexVerifier.verifyAllCriticalIndexes(
+      db = db,
+      userId = userId,
+      currentDeviceId = currentDeviceId,
+    )
+  }
+
+  private companion object {
+    const val RECORDINGS_SYNC_LIMIT = 500L
+    const val DEVICES_SYNC_LIMIT = 50L
+    const val MAX_AUDIO_CHUNKS_LIMIT = 100L
+  }
 }
+
+data class FirestoreDiagnosticsState(
+  val isProbing: Boolean = false,
+  val lastProbeLatencyMs: Long? = null,
+  val lastProbeEpochMs: Long = 0L,
+  val lastProbeOk: Boolean? = null,
+  val lastProbeErrorCode: String? = null,
+  val lastProbeMessage: String? = null,
+  val indexReport: FirestoreIndexVerificationReport = FirestoreIndexVerificationReport(),
+)
+

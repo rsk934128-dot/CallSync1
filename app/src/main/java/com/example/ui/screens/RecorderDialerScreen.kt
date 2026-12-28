@@ -168,6 +168,12 @@ fun RecorderDialerScreen(
   onSelectMinRecordingDuration: (Int) -> Unit = {},
   skipSilentRecordings: Boolean = false,
   onToggleSkipSilentRecordings: (Boolean) -> Unit = {},
+  callFilterConfig: com.example.model.CallRecordingFilterConfig = com.example.model.CallRecordingFilterConfig(),
+  onSelectDirectionFilter: (com.example.model.CallDirectionFilter) -> Unit = {},
+  onSelectContactFilterMode: (com.example.model.ContactFilterMode) -> Unit = {},
+  onAddFilteredNumber: (String) -> Unit = {},
+  onRemoveFilteredNumber: (String) -> Unit = {},
+  onClearFilteredNumbers: () -> Unit = {},
   cloudStorageQuotaMb: Int = 500,
   onCycleCloudStorageQuotaMb: () -> Unit = {},
   queuedUploadCount: Int = 0,
@@ -973,6 +979,12 @@ fun RecorderDialerScreen(
         onSelectMinDuration = onSelectMinRecordingDuration,
         skipSilentRecordings = skipSilentRecordings,
         onToggleSkipSilentRecordings = onToggleSkipSilentRecordings,
+        callFilterConfig = callFilterConfig,
+        onSelectDirectionFilter = onSelectDirectionFilter,
+        onSelectContactFilterMode = onSelectContactFilterMode,
+        onAddFilteredNumber = onAddFilteredNumber,
+        onRemoveFilteredNumber = onRemoveFilteredNumber,
+        onClearFilteredNumbers = onClearFilteredNumbers,
       )
     }
 

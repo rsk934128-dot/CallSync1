@@ -10,6 +10,7 @@ import android.util.Log
 import androidx.core.content.ContextCompat
 import com.example.data.LocalPrefsStore
 import com.example.model.CallDirection
+import com.example.model.CallRecordingFilterEvaluator
 
 /**
  * Coordinates call-state transitions from [PhoneStateReceiver], [CallMonitorService], and
@@ -120,6 +121,22 @@ object CallStateCoordinator {
 
       usingDeviceRecorderFolder = canUseDeviceRecorderFolder(appCtx, prefs)
       activeCallTriggeredRecording = true
+    }
+
+    val filterDecision =
+      CallRecordingFilterEvaluator.shouldRecordCall(
+        config = prefs.getCallRecordingFilterConfig(),
+        direction = direction,
+        phoneNumber = phoneNumber,
+        contactName = contactName,
+      )
+    if (!filterDecision.allowed) {
+      synchronized(lock) {
+        activeCallTriggeredRecording = false
+      }
+      Log.i(TAG, "Skipping auto call recording due to filter: ${filterDecision.reasonBn}")
+      RecorderStateHolder.onStopped(filterDecision.reasonBn)
+      return
     }
 
     if (usingDeviceRecorderFolder) {

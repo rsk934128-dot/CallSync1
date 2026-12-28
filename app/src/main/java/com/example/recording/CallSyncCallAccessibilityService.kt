@@ -14,7 +14,9 @@ import android.view.accessibility.AccessibilityEvent
 import androidx.core.app.NotificationCompat
 import com.example.MainActivity
 import com.example.R
+import com.example.data.LocalPrefsStore
 import com.example.model.CallDirection
+import com.example.model.CallRecordingFilterEvaluator
 
 /**
  * Optional, user-consented AccessibilityService used solely to enable seamless automatic
@@ -68,6 +70,19 @@ class CallSyncCallAccessibilityService : AccessibilityService() {
     direction: CallDirection,
   ): Boolean {
     return try {
+      if (direction != CallDirection.MANUAL) {
+        val decision =
+          CallRecordingFilterEvaluator.shouldRecordCall(
+            config = LocalPrefsStore(this).getCallRecordingFilterConfig(),
+            direction = direction,
+            phoneNumber = phoneNumber,
+            contactName = contactName,
+          )
+        if (!decision.allowed) {
+          RecorderStateHolder.onStopped(decision.reasonBn)
+          return false
+        }
+      }
       val hasMic =
         androidx.core.content.ContextCompat.checkSelfPermission(
           this,

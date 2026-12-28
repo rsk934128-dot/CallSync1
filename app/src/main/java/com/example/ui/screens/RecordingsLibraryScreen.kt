@@ -1,6 +1,8 @@
 package com.example.ui.screens
 
+import android.net.Uri
 import android.widget.Toast
+import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.AnimatedVisibility
@@ -35,7 +37,9 @@ import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.Add
+import androidx.compose.material.icons.rounded.AutoAwesome
 import androidx.compose.material.icons.rounded.BookmarkAdd
+import androidx.compose.material.icons.rounded.CleaningServices
 import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.CloudUpload
 import androidx.compose.material.icons.rounded.DeleteOutline
@@ -43,7 +47,10 @@ import androidx.compose.material.icons.rounded.Download
 import androidx.compose.material.icons.rounded.Lock
 import androidx.compose.material.icons.rounded.Mic
 import androidx.compose.material.icons.rounded.Search
+import androidx.compose.material.icons.rounded.Share
+import androidx.compose.material.icons.rounded.Star
 import androidx.compose.material.icons.rounded.Tune
+import androidx.compose.material.icons.rounded.WarningAmber
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
@@ -90,23 +97,32 @@ import com.example.model.UploadStatus
 import com.example.model.effectiveDisplayStatus
 import com.example.model.hasCloudAudio
 import com.example.model.isCloudStorageUploaded
+import com.example.recording.BackupExportFormat
 import com.example.recording.FlushProgress
 import com.example.recording.HiddenVaultStorage
 import com.example.recording.PlaybackState
 import com.example.recording.StorageCleanupSummary
+import com.example.ui.CallSyncViewModel
 import com.example.ui.UiState
+import com.example.ui.components.BackupExportScope
 import com.example.ui.components.BatchTagDialog
 import com.example.ui.components.CloudStorageUsageCard
 import com.example.ui.components.EditRecordingDialog
+import com.example.ui.components.ExportBackupDialog
 import com.example.ui.components.NowPlayingQueueBar
+import com.example.ui.components.RealtimeSearchFilterBar
 import com.example.ui.components.RecordingItemCard
 import com.example.ui.components.SavedVaultFiltersBar
+import com.example.ui.components.SearchFieldMode
 import com.example.ui.components.StorageCleanupControlCard
 import com.example.ui.components.SyncHealthDashboardCard
 import com.example.ui.components.SyncQueueControlBar
 import com.example.ui.components.VaultRangeFilterBar
 import com.example.ui.components.VaultRangeFilterState
+import com.example.ui.components.matchesRealtimeSearch
 import com.example.ui.components.matchesVaultRangeFilter
+import com.example.ui.components.resolveDateBoundsMs
+import com.example.ui.security.AppLockController
 import com.example.ui.theme.AmberContainer
 import com.example.ui.theme.AmberWarning
 import com.example.ui.theme.CoralError
@@ -120,7 +136,6 @@ import com.example.ui.theme.MonoFontFamily
 import com.example.ui.theme.SlateBorder
 import com.example.ui.theme.SlateCard
 import com.example.ui.theme.SlateElevated
-import java.nio.charset.StandardCharsets
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
@@ -133,6 +148,23 @@ private enum class RecordingFilter(val labelBn: String) {
   FAILED("ব্যর্থ"),
   ANNOTATED("নোট/ট্যাগ"),
 }
+
+private data class PendingSafExportRequest(
+  val format: BackupExportFormat,
+  val scope: BackupExportScope,
+  val recordings: List<CallRecording>,
+  val useBengaliCsvHeaders: Boolean,
+  val resolveDeviceLabel: (CallRecording) -> String,
+)
+
+private data class ExportDialogState(
+  val initialScope: BackupExportScope,
+  val initialFormat: BackupExportFormat,
+  val allRecordings: List<CallRecording>,
+  val filteredRecordings: List<CallRecording>,
+  val selectedRecordings: List<CallRecording>,
+  val resolveDeviceLabel: (CallRecording) -> String,
+)
 
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
@@ -147,6 +179,7 @@ fun RecordingsLibraryScreen(
   cloudStorageQuotaMb: Int = 500,
   onCycleCloudStorageQuotaMb: () -> Unit = {},
   sharingRecordingId: String? = null,
+  downloadingRecordingId: String? = null,
   queuedUploadCount: Int = 0,
   flushProgress: FlushProgress? = null,
   lastSyncError: String? = null,
@@ -176,6 +209,11 @@ fun RecordingsLibraryScreen(
   onToggleAutoDeleteAfter30Days: (Boolean) -> Unit = {},
   onRunStorageCleanup: (List<CallRecording>) -> Unit = {},
   onShareRecording: (CallRecording) -> Unit = {},
+  onDownloadRecording: (
+    recording: CallRecording,
+    onRequestLegacyPicker: (sourceFile: java.io.File, fileName: String, mimeType: String) -> Unit,
+  ) -> Unit = { _, _ -> },
+  onFinishLegacyAudioDownload: (sourceFile: java.io.File, uri: Uri, displayName: String) -> Unit = { _, _, _ -> },
   onTogglePlay: (CallRecording) -> Unit,
   onPlayWithQueue: (CallRecording, List<CallRecording>) -> Unit = { rec, _ -> onTogglePlay(rec) },
   onSkipPrevious: () -> Unit = {},
@@ -192,6 +230,23 @@ fun RecordingsLibraryScreen(
   onRetryFailed: (List<CallRecording>) -> Unit = onUploadAllPending,
   onRetryAllPending: (List<CallRecording>) -> Unit = onUploadAllPending,
   onExportCsvReport: (recordings: List<CallRecording>, resolver: (CallRecording) -> String) -> Unit = { _, _ -> },
+  onExportBackupToUri: (
+    destinationUri: Uri,
+    format: BackupExportFormat,
+    scopeKey: String,
+    scopeLabelBn: String,
+    recordings: List<CallRecording>,
+    useBengaliCsvHeaders: Boolean,
+    resolver: (CallRecording) -> String,
+  ) -> Unit = { _, _, _, _, _, _, _ -> },
+  onShareBackup: (
+    format: BackupExportFormat,
+    scopeKey: String,
+    scopeLabelBn: String,
+    recordings: List<CallRecording>,
+    useBengaliCsvHeaders: Boolean,
+    resolver: (CallRecording) -> String,
+  ) -> Unit = { _, _, _, _, _, _ -> },
   onDownloadAllRecent: (List<CallRecording>) -> Unit = {},
   onEditDetails: (
     recordingId: String,
@@ -203,16 +258,31 @@ fun RecordingsLibraryScreen(
   onDeleteRecording: (CallRecording) -> Unit,
   onBatchAddTags: (recordings: List<CallRecording>, tags: List<String>) -> Unit = { _, _ -> },
   onBatchDelete: (recordings: List<CallRecording>) -> Unit = {},
+  onBatchDeleteLocalOnly: (recordings: List<CallRecording>) -> Unit = {},
+  isBatchDeleting: Boolean = false,
+  dateRangeQueryState: CallSyncViewModel.DateRangeQueryUiState =
+    CallSyncViewModel.DateRangeQueryUiState.Idle,
+  onDateRangeQueryChange: (startEpochMs: Long?, endEpochMs: Long?) -> Unit = { _, _ -> },
   onOpenRecorder: () -> Unit = {},
 ) {
   val context = LocalContext.current
   var searchQuery by remember { mutableStateOf("") }
+  var searchMode by remember { mutableStateOf(SearchFieldMode.ALL) }
   var selectedFilter by remember { mutableStateOf(RecordingFilter.ALL) }
   var selectedTagFilter by remember { mutableStateOf<String?>(null) }
   var selectedDeviceFilter by remember { mutableStateOf<String?>(null) }
   var rangeFilterState by remember { mutableStateOf(VaultRangeFilterState()) }
   var showAdvancedDrawer by remember { mutableStateOf(false) }
   var showStoragePanel by remember { mutableStateOf(false) }
+
+  LaunchedEffect(
+    rangeFilterState.datePreset,
+    rangeFilterState.customStartUtcMillis,
+    rangeFilterState.customEndUtcMillis,
+  ) {
+    val (startMs, endMs) = resolveDateBoundsMs(rangeFilterState)
+    onDateRangeQueryChange(startMs, endMs)
+  }
 
   LaunchedEffect(requestedDeviceFilter) {
     if (!requestedDeviceFilter.isNullOrBlank()) {
@@ -230,59 +300,103 @@ fun RecordingsLibraryScreen(
   }
 
   var selectedIds by remember { mutableStateOf(setOf<String>()) }
-  var pendingExportPayload by remember { mutableStateOf<String?>(null) }
+  var showQuickCleanupPresets by remember { mutableStateOf(false) }
+  var pendingSafExport by remember { mutableStateOf<PendingSafExportRequest?>(null) }
+  var pendingLegacyDownload by remember { mutableStateOf<Pair<java.io.File, String>?>(null) }
+  var exportDialogState by remember { mutableStateOf<ExportDialogState?>(null) }
   var showBatchTagDialog by remember { mutableStateOf(false) }
   var showBatchDeleteConfirm by remember { mutableStateOf(false) }
   var editingTarget by remember { mutableStateOf<CallRecording?>(null) }
   var deletingTarget by remember { mutableStateOf<CallRecording?>(null) }
 
+  BackHandler(enabled = selectedIds.isNotEmpty()) {
+    selectedIds = emptySet()
+  }
+
   val exportCsvLauncher =
     rememberLauncherForActivityResult(ActivityResultContracts.CreateDocument("text/csv")) { uri ->
-      val content = pendingExportPayload
-      pendingExportPayload = null
-      if (uri != null && content != null) {
-        try {
-          context.contentResolver.openOutputStream(uri)?.use { out ->
-            out.write(content.toByteArray(StandardCharsets.UTF_8))
-          }
-          Toast.makeText(context, "CSV এক্সপোর্ট সংরক্ষিত হয়েছে", Toast.LENGTH_SHORT).show()
-        } catch (e: Exception) {
-          Toast.makeText(context, "CSV এক্সপোর্ট ব্যর্থ: ${e.localizedMessage}", Toast.LENGTH_SHORT).show()
-        }
+      val req = pendingSafExport
+      pendingSafExport = null
+      if (uri != null && req != null) {
+        onExportBackupToUri(
+          uri,
+          BackupExportFormat.CSV,
+          req.scope.key,
+          req.scope.labelBn,
+          req.recordings,
+          req.useBengaliCsvHeaders,
+          req.resolveDeviceLabel,
+        )
       }
     }
 
   val exportJsonLauncher =
     rememberLauncherForActivityResult(ActivityResultContracts.CreateDocument("application/json")) { uri ->
-      val content = pendingExportPayload
-      pendingExportPayload = null
-      if (uri != null && content != null) {
-        try {
-          context.contentResolver.openOutputStream(uri)?.use { out ->
-            out.write(content.toByteArray(StandardCharsets.UTF_8))
-          }
-          Toast.makeText(context, "JSON এক্সপোর্ট সংরক্ষিত হয়েছে", Toast.LENGTH_SHORT).show()
-        } catch (e: Exception) {
-          Toast.makeText(context, "JSON এক্সপোর্ট ব্যর্থ: ${e.localizedMessage}", Toast.LENGTH_SHORT).show()
-        }
+      val req = pendingSafExport
+      pendingSafExport = null
+      if (uri != null && req != null) {
+        onExportBackupToUri(
+          uri,
+          BackupExportFormat.JSON,
+          req.scope.key,
+          req.scope.labelBn,
+          req.recordings,
+          false,
+          req.resolveDeviceLabel,
+        )
       }
     }
 
   val exportExcelLauncher =
     rememberLauncherForActivityResult(ActivityResultContracts.CreateDocument("application/vnd.ms-excel")) { uri ->
-      val content = pendingExportPayload
-      pendingExportPayload = null
-      if (uri != null && content != null) {
-        try {
-          context.contentResolver.openOutputStream(uri)?.use { out ->
-            out.write(content.toByteArray(StandardCharsets.UTF_8))
-          }
-          Toast.makeText(context, "Excel (.xls) এক্সপোর্ট সংরক্ষিত হয়েছে", Toast.LENGTH_SHORT).show()
-        } catch (e: Exception) {
-          Toast.makeText(context, "Excel এক্সপোর্ট ব্যর্থ: ${e.localizedMessage}", Toast.LENGTH_SHORT).show()
-        }
+      val req = pendingSafExport
+      pendingSafExport = null
+      if (uri != null && req != null) {
+        onExportBackupToUri(
+          uri,
+          BackupExportFormat.EXCEL,
+          req.scope.key,
+          req.scope.labelBn,
+          req.recordings,
+          false,
+          req.resolveDeviceLabel,
+        )
       }
     }
+
+  val legacyAudioDownloadLauncher =
+    rememberLauncherForActivityResult(ActivityResultContracts.CreateDocument("audio/*")) { uri ->
+      val pending = pendingLegacyDownload
+      pendingLegacyDownload = null
+      if (uri != null && pending != null) {
+        onFinishLegacyAudioDownload(pending.first, uri, pending.second)
+      }
+    }
+
+  fun launchSafExport(
+    format: BackupExportFormat,
+    scope: BackupExportScope,
+    recordings: List<CallRecording>,
+    useBengaliCsvHeaders: Boolean,
+    resolver: (CallRecording) -> String,
+  ) {
+    if (recordings.isEmpty() || isExportingCsv) return
+    pendingSafExport =
+      PendingSafExportRequest(
+        format = format,
+        scope = scope,
+        recordings = recordings,
+        useBengaliCsvHeaders = useBengaliCsvHeaders,
+        resolveDeviceLabel = resolver,
+      )
+    val fileName = buildBackupFileName("${scope.key}-backup", format.extension)
+    AppLockController.suppressNextBackgroundLock()
+    when (format) {
+      BackupExportFormat.CSV -> exportCsvLauncher.launch(fileName)
+      BackupExportFormat.JSON -> exportJsonLauncher.launch(fileName)
+      BackupExportFormat.EXCEL -> exportExcelLauncher.launch(fileName)
+    }
+  }
 
   when (recordingsState) {
     is UiState.Loading -> {
@@ -365,10 +479,44 @@ fun RecordingsLibraryScreen(
           searchQuery.trim().lowercase().split(Regex("\\s+")).filter { it.isNotEmpty() }
         }
 
+      val isLiveRangeQueryLoading =
+        rangeFilterState.hasDateFilter &&
+          dateRangeQueryState is CallSyncViewModel.DateRangeQueryUiState.Loading
+      val liveRangeQueryError =
+        (dateRangeQueryState as? CallSyncViewModel.DateRangeQueryUiState.Error)?.message
+      val liveRangeSuccessRecords =
+        if (rangeFilterState.hasDateFilter &&
+          dateRangeQueryState is CallSyncViewModel.DateRangeQueryUiState.Success
+        ) {
+          dateRangeQueryState.records
+        } else {
+          null
+        }
+      val isLiveRangeQueryActive = liveRangeSuccessRecords != null
+
+      val searchSourceRecords =
+        remember(allRecordings, liveRangeSuccessRecords, rangeFilterState) {
+          if (liveRangeSuccessRecords == null) {
+            allRecordings
+          } else {
+            val remoteIds =
+              liveRangeSuccessRecords.mapTo(HashSet(liveRangeSuccessRecords.size)) { it.id }
+            val matchingLocalOrRecent =
+              allRecordings.filter { rec ->
+                rec.id !in remoteIds && matchesVaultRangeFilter(rec, rangeFilterState)
+              }
+            (matchingLocalOrRecent + liveRangeSuccessRecords)
+              .sortedByDescending {
+                it.createdAt?.toDate()?.time ?: it.updatedAt?.toDate()?.time ?: 0L
+              }
+          }
+        }
+
       val filtered =
         remember(
-          allRecordings,
-          searchTokens,
+          searchSourceRecords,
+          searchQuery,
+          searchMode,
           selectedFilter,
           selectedTagFilter,
           selectedDeviceFilter,
@@ -376,7 +524,7 @@ fun RecordingsLibraryScreen(
           deviceLookup,
           starredIds,
         ) {
-          allRecordings.filter { item ->
+          searchSourceRecords.filter { item ->
             val status = item.effectiveDisplayStatus()
             val matchesFilter =
               when (selectedFilter) {
@@ -396,19 +544,13 @@ fun RecordingsLibraryScreen(
             val matchesRange = matchesVaultRangeFilter(item, rangeFilterState)
             val resolvedDevName =
               deviceLookup[item.deviceId]?.deviceName?.ifBlank { item.deviceName } ?: item.deviceName
-            val phoneDigits = item.phoneNumber.filter { it.isDigit() }
             val matchesSearch =
-              searchTokens.isEmpty() ||
-                searchTokens.all { tok ->
-                  val tokDigits = tok.filter { it.isDigit() }
-                  item.phoneNumber.lowercase().contains(tok) ||
-                    item.contactName.lowercase().contains(tok) ||
-                    item.notes.lowercase().contains(tok) ||
-                    item.fileName.lowercase().contains(tok) ||
-                    resolvedDevName.lowercase().contains(tok) ||
-                    item.tags.any { it.lowercase().contains(tok) } ||
-                    (tokDigits.length >= 2 && phoneDigits.contains(tokDigits))
-                }
+              matchesRealtimeSearch(
+                item = item,
+                resolvedDeviceName = resolvedDevName,
+                rawQuery = searchQuery,
+                mode = searchMode,
+              )
             matchesFilter && matchesTag && matchesDevice && matchesRange && matchesSearch
           }
         }
@@ -592,121 +734,43 @@ fun RecordingsLibraryScreen(
           )
         }
 
-        // Search Bar + Advanced Filter & Export Drawer Toggle
+        // Real-Time Firestore Search & Filter Bar (phone number, contact name, date range)
         item(key = "search_row") {
           val trimmedSearch = searchQuery.trim()
           val isAlreadySavedSearch =
             trimmedSearch.isNotEmpty() &&
               savedSearches.any { it.equals(trimmedSearch, ignoreCase = true) }
 
-          Row(
-            modifier = Modifier.fillMaxWidth(),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(8.dp),
-          ) {
-            OutlinedTextField(
-              value = searchQuery,
-              onValueChange = { searchQuery = it },
-              placeholder = { Text("নাম, নম্বর বা নোট খুঁজুন...", maxLines = 1, overflow = TextOverflow.Ellipsis) },
-              leadingIcon = { Icon(Icons.Rounded.Search, contentDescription = null) },
-              trailingIcon = {
-                if (searchQuery.isNotEmpty()) {
-                  Row(verticalAlignment = Alignment.CenterVertically) {
-                    if (trimmedSearch.isNotEmpty()) {
-                      IconButton(
-                        onClick = {
-                          onSaveSearchQuery(trimmedSearch)
-                          Toast.makeText(context, "সার্চ সংরক্ষিত হয়েছে ✓", Toast.LENGTH_SHORT).show()
-                        },
-                        modifier =
-                          Modifier.minimumInteractiveComponentSize().testTag("save_search_query_button"),
-                      ) {
-                        Icon(
-                          imageVector = Icons.Rounded.BookmarkAdd,
-                          contentDescription = "সার্চ সংরক্ষণ করুন",
-                          tint = if (isAlreadySavedSearch) CyanSecondary else EmeraldBright,
-                        )
-                      }
-                    }
-                    IconButton(
-                      onClick = { searchQuery = "" },
-                      modifier = Modifier.minimumInteractiveComponentSize().testTag("clear_search_button"),
-                    ) {
-                      Icon(Icons.Rounded.Close, contentDescription = "সার্চ মুছুন")
-                    }
-                  }
-                }
-              },
-              keyboardOptions = KeyboardOptions(imeAction = ImeAction.Search),
-              keyboardActions =
-                KeyboardActions(
-                  onSearch = {
-                    if (trimmedSearch.isNotEmpty()) {
-                      onSaveSearchQuery(trimmedSearch)
-                    }
-                  }
-                ),
-              singleLine = true,
-              modifier = Modifier.weight(1f).testTag("recordings_search_input"),
-              shape = MaterialTheme.shapes.medium,
-              colors =
-                OutlinedTextFieldDefaults.colors(
-                  focusedBorderColor = EmeraldPrimary,
-                  unfocusedBorderColor = SlateBorder,
-                  focusedContainerColor = SlateCard,
-                  unfocusedContainerColor = SlateCard,
-                ),
-            )
-
-            Surface(
-              color =
-                if (showAdvancedDrawer || activeAdvancedFilterCount > 0) EmeraldContainer
-                else SlateCard,
-              shape = MaterialTheme.shapes.medium,
-              modifier =
-                Modifier.minimumInteractiveComponentSize()
-                  .border(
-                    1.dp,
-                    if (showAdvancedDrawer || activeAdvancedFilterCount > 0) EmeraldBright
-                    else SlateBorder,
-                    MaterialTheme.shapes.medium,
-                  )
-                  .clip(MaterialTheme.shapes.medium)
-                  .clickable { showAdvancedDrawer = !showAdvancedDrawer }
-                  .testTag("toggle_filters_drawer_button"),
-            ) {
-              Box(
-                modifier = Modifier.size(52.dp),
-                contentAlignment = Alignment.Center,
-              ) {
-                Icon(
-                  imageVector = Icons.Rounded.Tune,
-                  contentDescription = "ফিল্টার ও এক্সপোর্ট অপশন",
-                  tint =
-                    if (showAdvancedDrawer || activeAdvancedFilterCount > 0) EmeraldBright
-                    else MaterialTheme.colorScheme.onSurfaceVariant,
-                )
-                if (activeAdvancedFilterCount > 0) {
-                  Box(
-                    modifier =
-                      Modifier.align(Alignment.TopEnd)
-                        .padding(6.dp)
-                        .size(16.dp)
-                        .clip(CircleShape)
-                        .background(EmeraldPrimary),
-                    contentAlignment = Alignment.Center,
-                  ) {
-                    Text(
-                      text = activeAdvancedFilterCount.toString(),
-                      style = MaterialTheme.typography.labelSmall,
-                      fontWeight = FontWeight.Bold,
-                      color = MidnightNavy,
-                    )
-                  }
-                }
-              }
-            }
-          }
+          RealtimeSearchFilterBar(
+            searchQuery = searchQuery,
+            onSearchQueryChange = { searchQuery = it },
+            searchMode = searchMode,
+            onSearchModeChange = { searchMode = it },
+            rangeFilterState = rangeFilterState,
+            onRangeFilterStateChange = { rangeFilterState = it },
+            matchedCount = filtered.size,
+            totalCount = allRecordings.size,
+            isLiveRangeQueryLoading = isLiveRangeQueryLoading,
+            isLiveRangeQueryActive = isLiveRangeQueryActive,
+            liveRangeQueryError = liveRangeQueryError,
+            isAlreadySavedSearch = isAlreadySavedSearch,
+            onSaveSearchQuery = { query ->
+              onSaveSearchQuery(query)
+              Toast.makeText(context, "সার্চ সংরক্ষিত হয়েছে ✓", Toast.LENGTH_SHORT).show()
+            },
+            onClearAllFilters = {
+              searchQuery = ""
+              searchMode = SearchFieldMode.ALL
+              selectedFilter = RecordingFilter.ALL
+              selectedTagFilter = null
+              selectedDeviceFilter = null
+              rangeFilterState = VaultRangeFilterState()
+            },
+            showAdvancedDrawer = showAdvancedDrawer,
+            activeAdvancedFilterCount = activeAdvancedFilterCount,
+            onToggleAdvancedDrawer = { showAdvancedDrawer = !showAdvancedDrawer },
+            hasAnyActiveFilter = hasAnyActiveFilter,
+          )
         }
 
         // Primary Status Filter Chips + Quick Sync All Button
@@ -909,13 +973,23 @@ fun RecordingsLibraryScreen(
                     ) {
                       Button(
                         onClick = {
-                          pendingExportPayload =
-                            buildRecordingsExcelXml(allRecordings, resolveDeviceLabel)
-                          val stamp = SimpleDateFormat("yyyy-MM-dd_HHmm", Locale.US).format(Date())
-                          exportExcelLauncher.launch("callsync-all-call-logs-$stamp.xls")
+                          val defaultScope =
+                            if (hasFilteredSubset) BackupExportScope.FILTERED
+                            else BackupExportScope.ALL
+                          exportDialogState =
+                            ExportDialogState(
+                              initialScope = defaultScope,
+                              initialFormat = BackupExportFormat.CSV,
+                              allRecordings = allRecordings,
+                              filteredRecordings = filtered,
+                              selectedRecordings = emptyList(),
+                              resolveDeviceLabel = resolveDeviceLabel,
+                            )
                         },
+                        enabled = allRecordings.isNotEmpty() && !isExportingCsv,
                         modifier =
-                          Modifier.minimumInteractiveComponentSize().testTag("export_all_excel_button"),
+                          Modifier.minimumInteractiveComponentSize()
+                            .testTag("open_backup_export_dialog_button"),
                         colors =
                           ButtonDefaults.buttonColors(
                             containerColor = EmeraldPrimary,
@@ -923,17 +997,27 @@ fun RecordingsLibraryScreen(
                           ),
                         contentPadding = PaddingValues(horizontal = 12.dp, vertical = 8.dp),
                       ) {
-                        Icon(Icons.Rounded.Download, contentDescription = null, modifier = Modifier.size(16.dp))
+                        Icon(
+                          Icons.Rounded.Share,
+                          contentDescription = null,
+                          modifier = Modifier.size(16.dp),
+                        )
                         Spacer(modifier = Modifier.width(6.dp))
-                        Text("Excel (.xls)")
+                        Text("ব্যাকআপ / শেয়ার")
                       }
                       OutlinedButton(
                         onClick = {
-                          pendingExportPayload =
-                            buildRecordingsCsv(allRecordings, resolveDeviceLabel)
-                          val stamp = SimpleDateFormat("yyyy-MM-dd_HHmm", Locale.US).format(Date())
-                          exportCsvLauncher.launch("callsync-all-call-logs-$stamp.csv")
+                          launchSafExport(
+                            format = BackupExportFormat.CSV,
+                            scope =
+                              if (hasFilteredSubset) BackupExportScope.FILTERED
+                              else BackupExportScope.ALL,
+                            recordings = if (hasFilteredSubset) filtered else allRecordings,
+                            useBengaliCsvHeaders = true,
+                            resolver = resolveDeviceLabel,
+                          )
                         },
+                        enabled = (if (hasFilteredSubset) filtered else allRecordings).isNotEmpty() && !isExportingCsv,
                         modifier =
                           Modifier.minimumInteractiveComponentSize().testTag("export_all_csv_button"),
                         contentPadding = PaddingValues(horizontal = 12.dp, vertical = 8.dp),
@@ -945,36 +1029,75 @@ fun RecordingsLibraryScreen(
                           tint = CyanSecondary,
                         )
                         Spacer(modifier = Modifier.width(6.dp))
-                        Text("CSV (.csv)", color = CyanSecondary)
+                        Text(
+                          if (hasFilteredSubset) "ফিল্টার CSV (${filtered.size})" else "CSV (.csv)",
+                          color = CyanSecondary,
+                        )
+                      }
+                      OutlinedButton(
+                        onClick = {
+                          launchSafExport(
+                            format = BackupExportFormat.JSON,
+                            scope =
+                              if (hasFilteredSubset) BackupExportScope.FILTERED
+                              else BackupExportScope.ALL,
+                            recordings = if (hasFilteredSubset) filtered else allRecordings,
+                            useBengaliCsvHeaders = false,
+                            resolver = resolveDeviceLabel,
+                          )
+                        },
+                        enabled = (if (hasFilteredSubset) filtered else allRecordings).isNotEmpty() && !isExportingCsv,
+                        modifier =
+                          Modifier.minimumInteractiveComponentSize().testTag("export_all_json_button"),
+                        contentPadding = PaddingValues(horizontal = 12.dp, vertical = 8.dp),
+                      ) {
+                        Icon(
+                          Icons.Rounded.Download,
+                          contentDescription = null,
+                          modifier = Modifier.size(16.dp),
+                          tint = EmeraldBright,
+                        )
+                        Spacer(modifier = Modifier.width(6.dp))
+                        Text(
+                          if (hasFilteredSubset) "ফিল্টার JSON (${filtered.size})" else "JSON (.json)",
+                          color = EmeraldBright,
+                        )
+                      }
+                      OutlinedButton(
+                        onClick = {
+                          launchSafExport(
+                            format = BackupExportFormat.EXCEL,
+                            scope = BackupExportScope.ALL,
+                            recordings = allRecordings,
+                            useBengaliCsvHeaders = false,
+                            resolver = resolveDeviceLabel,
+                          )
+                        },
+                        enabled = allRecordings.isNotEmpty() && !isExportingCsv,
+                        modifier =
+                          Modifier.minimumInteractiveComponentSize().testTag("export_all_excel_button"),
+                        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 8.dp),
+                      ) {
+                        Text("Excel (.xls)", color = EmeraldBright)
                       }
                       if (hasFilteredSubset) {
                         OutlinedButton(
                           onClick = {
-                            pendingExportPayload =
-                              buildRecordingsExcelXml(filtered, resolveDeviceLabel)
-                            val stamp = SimpleDateFormat("yyyy-MM-dd_HHmm", Locale.US).format(Date())
-                            exportExcelLauncher.launch("callsync-filtered-call-logs-$stamp.xls")
+                            launchSafExport(
+                              format = BackupExportFormat.EXCEL,
+                              scope = BackupExportScope.FILTERED,
+                              recordings = filtered,
+                              useBengaliCsvHeaders = false,
+                              resolver = resolveDeviceLabel,
+                            )
                           },
+                          enabled = !isExportingCsv,
                           modifier =
                             Modifier.minimumInteractiveComponentSize()
                               .testTag("export_filtered_excel_button"),
                           contentPadding = PaddingValues(horizontal = 10.dp, vertical = 8.dp),
                         ) {
                           Text("ফিল্টার Excel (${filtered.size})", color = EmeraldBright)
-                        }
-                        OutlinedButton(
-                          onClick = {
-                            pendingExportPayload =
-                              buildRecordingsCsv(filtered, resolveDeviceLabel)
-                            val stamp = SimpleDateFormat("yyyy-MM-dd_HHmm", Locale.US).format(Date())
-                            exportCsvLauncher.launch("callsync-filtered-call-logs-$stamp.csv")
-                          },
-                          modifier =
-                            Modifier.minimumInteractiveComponentSize()
-                              .testTag("export_filtered_csv_button"),
-                          contentPadding = PaddingValues(horizontal = 10.dp, vertical = 8.dp),
-                        ) {
-                          Text("ফিল্টার CSV (${filtered.size})", color = EmeraldBright)
                         }
                       }
                     }
@@ -1055,13 +1178,21 @@ fun RecordingsLibraryScreen(
             }
           }
         } else {
-          // Batch selection strip (compact when nothing selected, expands actions when active)
+          // Batch selection strip with smart quick-select cleanup presets & live storage estimate
           item(key = "batch_bar") {
             val filteredIds = remember(filtered) { filtered.map { it.id }.toSet() }
             val activeSelection =
               remember(selectedIds, allRecordings) {
                 selectedIds.intersect(allRecordings.map { it.id }.toSet())
               }
+            val selectedList =
+              remember(allRecordings, activeSelection) {
+                allRecordings.filter { it.id in activeSelection }
+              }
+            val selectedBytes =
+              remember(selectedList) { selectedList.sumOf { it.fileSizeBytes.coerceAtLeast(0L) } }
+            val selectedChunks =
+              remember(selectedList) { selectedList.sumOf { it.audioChunkCount.coerceAtLeast(0L) } }
             val selectedVisibleCount = filteredIds.count { it in activeSelection }
             val selectAllState =
               when {
@@ -1069,6 +1200,46 @@ fun RecordingsLibraryScreen(
                 selectedVisibleCount > 0 -> ToggleableState.Indeterminate
                 else -> ToggleableState.Off
               }
+
+            val nowMs = System.currentTimeMillis()
+            val dayMs = 24L * 60L * 60L * 1000L
+            val older30SyncedIds =
+              remember(filtered, starredIds) {
+                filtered
+                  .filter { rec ->
+                    val tsMs = rec.createdAt?.toDate()?.time ?: rec.updatedAt?.toDate()?.time ?: 0L
+                    rec.id !in starredIds && !rec.starred && rec.hasCloudAudio() &&
+                      tsMs in 1L..(nowMs - 30L * dayMs)
+                  }
+                  .map { it.id }
+                  .toSet()
+              }
+            val older7SyncedIds =
+              remember(filtered, starredIds) {
+                filtered
+                  .filter { rec ->
+                    val tsMs = rec.createdAt?.toDate()?.time ?: rec.updatedAt?.toDate()?.time ?: 0L
+                    rec.id !in starredIds && !rec.starred && rec.hasCloudAudio() &&
+                      tsMs in 1L..(nowMs - 7L * dayMs)
+                  }
+                  .map { it.id }
+                  .toSet()
+              }
+            val allSyncedUnstarredIds =
+              remember(filtered, starredIds) {
+                filtered
+                  .filter { rec -> rec.id !in starredIds && !rec.starred && rec.hasCloudAudio() }
+                  .map { it.id }
+                  .toSet()
+              }
+            val allUnstarredIds =
+              remember(filtered, starredIds) {
+                filtered
+                  .filter { rec -> rec.id !in starredIds && !rec.starred }
+                  .map { it.id }
+                  .toSet()
+              }
+
             Surface(
               color =
                 if (activeSelection.isNotEmpty()) EmeraldContainer.copy(alpha = 0.42f)
@@ -1096,13 +1267,14 @@ fun RecordingsLibraryScreen(
                   Row(
                     verticalAlignment = Alignment.CenterVertically,
                     modifier =
-                      Modifier.clip(RoundedCornerShape(8.dp))
+                      Modifier.weight(1f)
+                        .clip(RoundedCornerShape(8.dp))
                         .clickable {
                           selectedIds =
                             if (selectAllState == ToggleableState.On) selectedIds - filteredIds
                             else selectedIds + filteredIds
                         }
-                        .padding(end = 8.dp),
+                        .padding(end = 6.dp),
                   ) {
                     TriStateCheckbox(
                       state = selectAllState,
@@ -1119,21 +1291,57 @@ fun RecordingsLibraryScreen(
                         ),
                       modifier = Modifier.testTag("select_all_recordings_checkbox"),
                     )
-                    Text(
-                      text =
-                        when {
-                          activeSelection.isNotEmpty() -> "${activeSelection.size}টি সিলেক্ট করা"
-                          hasAnyActiveFilter -> "ফলাফল: ${filtered.size}টি রেকর্ডিং"
-                          else -> "সব সিলেক্ট (${filtered.size})"
-                        },
-                      style = MaterialTheme.typography.labelLarge,
-                      color =
-                        if (activeSelection.isNotEmpty() || hasAnyActiveFilter) EmeraldBright
-                        else MaterialTheme.colorScheme.onSurface,
-                    )
+                    Column {
+                      Text(
+                        text =
+                          when {
+                            activeSelection.isNotEmpty() ->
+                              "${activeSelection.size}টি সিলেক্ট • ${formatFileSize(selectedBytes)}"
+                            hasAnyActiveFilter -> "ফলাফল: ${filtered.size}টি রেকর্ডিং"
+                            else -> "সব সিলেক্ট (${filtered.size})"
+                          },
+                        style = MaterialTheme.typography.labelLarge,
+                        color =
+                          if (activeSelection.isNotEmpty() || hasAnyActiveFilter) EmeraldBright
+                          else MaterialTheme.colorScheme.onSurface,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                      )
+                      if (activeSelection.isNotEmpty() && selectedChunks > 0L) {
+                        Text(
+                          text = "${selectedChunks}টি ক্লাউড অডিও চ্যাঙ্ক",
+                          style = MaterialTheme.typography.labelSmall.copy(fontFamily = MonoFontFamily),
+                          color = CyanSecondary,
+                          maxLines = 1,
+                        )
+                      }
+                    }
                   }
 
                   Row(verticalAlignment = Alignment.CenterVertically) {
+                    FilterChip(
+                      selected = showQuickCleanupPresets,
+                      onClick = { showQuickCleanupPresets = !showQuickCleanupPresets },
+                      leadingIcon = {
+                        Icon(
+                          Icons.Rounded.CleaningServices,
+                          contentDescription = null,
+                          modifier = Modifier.size(15.dp),
+                        )
+                      },
+                      label = {
+                        Text("ক্লিনআপ", style = MaterialTheme.typography.labelSmall)
+                      },
+                      colors =
+                        FilterChipDefaults.filterChipColors(
+                          selectedContainerColor = CyanContainer,
+                          selectedLabelColor = CyanSecondary,
+                          selectedLeadingIconColor = CyanSecondary,
+                        ),
+                      modifier =
+                        Modifier.minimumInteractiveComponentSize()
+                          .testTag("toggle_quick_cleanup_presets_chip"),
+                    )
                     if (hasAnyActiveFilter && activeSelection.isEmpty()) {
                       TextButton(
                         onClick = {
@@ -1160,11 +1368,112 @@ fun RecordingsLibraryScreen(
                   }
                 }
 
-                AnimatedVisibility(visible = activeSelection.isNotEmpty()) {
-                  val selectedList =
-                    remember(allRecordings, activeSelection) {
-                      allRecordings.filter { it.id in activeSelection }
+                // Quick-Select Cleanup Presets Row
+                AnimatedVisibility(visible = showQuickCleanupPresets) {
+                  Column(
+                    modifier = Modifier.padding(horizontal = 4.dp, vertical = 2.dp),
+                    verticalArrangement = Arrangement.spacedBy(5.dp),
+                  ) {
+                    Row(
+                      verticalAlignment = Alignment.CenterVertically,
+                      horizontalArrangement = Arrangement.spacedBy(5.dp),
+                    ) {
+                      Icon(
+                        Icons.Rounded.AutoAwesome,
+                        contentDescription = null,
+                        tint = CyanSecondary,
+                        modifier = Modifier.size(14.dp),
+                      )
+                      Text(
+                        text = "পুরোনো সিঙ্কড কল দ্রুত সিলেক্ট (স্টার্ড কল স্বয়ংক্রিয়ভাবে সুরক্ষিত)",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                      )
                     }
+                    FlowRow(
+                      horizontalArrangement = Arrangement.spacedBy(6.dp),
+                      verticalArrangement = Arrangement.spacedBy(4.dp),
+                    ) {
+                      FilterChip(
+                        selected =
+                          older30SyncedIds.isNotEmpty() && selectedIds == older30SyncedIds,
+                        enabled = older30SyncedIds.isNotEmpty(),
+                        onClick = { selectedIds = older30SyncedIds },
+                        label = { Text("৩০+ দিন সিঙ্কড (${older30SyncedIds.size})") },
+                        colors =
+                          FilterChipDefaults.filterChipColors(
+                            selectedContainerColor = AmberContainer,
+                            selectedLabelColor = AmberWarning,
+                          ),
+                        modifier =
+                          Modifier.minimumInteractiveComponentSize()
+                            .testTag("quick_select_30d_synced"),
+                      )
+                      FilterChip(
+                        selected =
+                          older7SyncedIds.isNotEmpty() && selectedIds == older7SyncedIds,
+                        enabled = older7SyncedIds.isNotEmpty(),
+                        onClick = { selectedIds = older7SyncedIds },
+                        label = { Text("৭+ দিন সিঙ্কড (${older7SyncedIds.size})") },
+                        colors =
+                          FilterChipDefaults.filterChipColors(
+                            selectedContainerColor = CyanContainer,
+                            selectedLabelColor = CyanSecondary,
+                          ),
+                        modifier =
+                          Modifier.minimumInteractiveComponentSize()
+                            .testTag("quick_select_7d_synced"),
+                      )
+                      FilterChip(
+                        selected =
+                          allSyncedUnstarredIds.isNotEmpty() &&
+                            selectedIds == allSyncedUnstarredIds,
+                        enabled = allSyncedUnstarredIds.isNotEmpty(),
+                        onClick = { selectedIds = allSyncedUnstarredIds },
+                        label = { Text("সব সিঙ্কড আনস্টার্ড (${allSyncedUnstarredIds.size})") },
+                        colors =
+                          FilterChipDefaults.filterChipColors(
+                            selectedContainerColor = EmeraldContainer,
+                            selectedLabelColor = EmeraldBright,
+                          ),
+                        modifier =
+                          Modifier.minimumInteractiveComponentSize()
+                            .testTag("quick_select_all_synced_unstarred"),
+                      )
+                      FilterChip(
+                        selected =
+                          allUnstarredIds.isNotEmpty() && selectedIds == allUnstarredIds,
+                        enabled = allUnstarredIds.isNotEmpty(),
+                        onClick = { selectedIds = allUnstarredIds },
+                        label = { Text("সব আনস্টার্ড (${allUnstarredIds.size})") },
+                        modifier =
+                          Modifier.minimumInteractiveComponentSize()
+                            .testTag("quick_select_all_unstarred"),
+                      )
+                    }
+                  }
+                }
+
+                AnimatedVisibility(visible = isBatchDeleting) {
+                  Row(
+                    modifier = Modifier.fillMaxWidth().padding(horizontal = 6.dp, vertical = 4.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                  ) {
+                    CircularProgressIndicator(
+                      modifier = Modifier.size(16.dp),
+                      color = CoralError,
+                      strokeWidth = 2.dp,
+                    )
+                    Text(
+                      text = "নির্বাচিত রেকর্ডিং ও অডিও চ্যাঙ্ক মুছে ফেলা হচ্ছে...",
+                      style = MaterialTheme.typography.labelSmall,
+                      color = CoralError,
+                    )
+                  }
+                }
+
+                AnimatedVisibility(visible = activeSelection.isNotEmpty()) {
                   FlowRow(
                     modifier = Modifier.padding(bottom = 6.dp, start = 4.dp, end = 4.dp),
                     horizontalArrangement = Arrangement.spacedBy(8.dp),
@@ -1172,6 +1481,7 @@ fun RecordingsLibraryScreen(
                   ) {
                     OutlinedButton(
                       onClick = { showBatchTagDialog = true },
+                      enabled = !isBatchDeleting,
                       modifier = Modifier.minimumInteractiveComponentSize().testTag("batch_tag_button"),
                       contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp),
                     ) {
@@ -1181,11 +1491,42 @@ fun RecordingsLibraryScreen(
                     }
                     OutlinedButton(
                       onClick = {
-                        pendingExportPayload =
-                          buildRecordingsExcelXml(selectedList, resolveDeviceLabel)
-                        val stamp = SimpleDateFormat("yyyy-MM-dd_HHmm", Locale.US).format(Date())
-                        exportExcelLauncher.launch("callsync-selected-logs-$stamp.xls")
+                        exportDialogState =
+                          ExportDialogState(
+                            initialScope = BackupExportScope.SELECTED,
+                            initialFormat = BackupExportFormat.CSV,
+                            allRecordings = allRecordings,
+                            filteredRecordings = filtered,
+                            selectedRecordings = selectedList,
+                            resolveDeviceLabel = resolveDeviceLabel,
+                          )
                       },
+                      enabled = !isBatchDeleting && !isExportingCsv,
+                      modifier =
+                        Modifier.minimumInteractiveComponentSize()
+                          .testTag("batch_export_share_button"),
+                      contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp),
+                    ) {
+                      Icon(
+                        Icons.Rounded.Share,
+                        contentDescription = null,
+                        modifier = Modifier.size(16.dp),
+                        tint = EmeraldBright,
+                      )
+                      Spacer(modifier = Modifier.width(4.dp))
+                      Text("এক্সপোর্ট / শেয়ার", color = EmeraldBright)
+                    }
+                    OutlinedButton(
+                      onClick = {
+                        launchSafExport(
+                          format = BackupExportFormat.EXCEL,
+                          scope = BackupExportScope.SELECTED,
+                          recordings = selectedList,
+                          useBengaliCsvHeaders = false,
+                          resolver = resolveDeviceLabel,
+                        )
+                      },
+                      enabled = !isBatchDeleting && !isExportingCsv,
                       modifier =
                         Modifier.minimumInteractiveComponentSize().testTag("batch_export_excel_button"),
                       contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp),
@@ -1194,11 +1535,15 @@ fun RecordingsLibraryScreen(
                     }
                     OutlinedButton(
                       onClick = {
-                        pendingExportPayload =
-                          buildRecordingsCsv(selectedList, resolveDeviceLabel)
-                        val stamp = SimpleDateFormat("yyyy-MM-dd_HHmm", Locale.US).format(Date())
-                        exportCsvLauncher.launch("callsync-selected-logs-$stamp.csv")
+                        launchSafExport(
+                          format = BackupExportFormat.CSV,
+                          scope = BackupExportScope.SELECTED,
+                          recordings = selectedList,
+                          useBengaliCsvHeaders = true,
+                          resolver = resolveDeviceLabel,
+                        )
                       },
+                      enabled = !isBatchDeleting && !isExportingCsv,
                       modifier =
                         Modifier.minimumInteractiveComponentSize().testTag("batch_export_csv_button"),
                       contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp),
@@ -1207,10 +1552,15 @@ fun RecordingsLibraryScreen(
                     }
                     OutlinedButton(
                       onClick = {
-                        pendingExportPayload = buildRecordingsJson(selectedList)
-                        val stamp = SimpleDateFormat("yyyy-MM-dd_HHmm", Locale.US).format(Date())
-                        exportJsonLauncher.launch("callsync-selected-logs-$stamp.json")
+                        launchSafExport(
+                          format = BackupExportFormat.JSON,
+                          scope = BackupExportScope.SELECTED,
+                          recordings = selectedList,
+                          useBengaliCsvHeaders = false,
+                          resolver = resolveDeviceLabel,
+                        )
                       },
+                      enabled = !isBatchDeleting && !isExportingCsv,
                       modifier =
                         Modifier.minimumInteractiveComponentSize().testTag("batch_export_json_button"),
                       contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp),
@@ -1219,12 +1569,13 @@ fun RecordingsLibraryScreen(
                     }
                     OutlinedButton(
                       onClick = { showBatchDeleteConfirm = true },
+                      enabled = !isBatchDeleting,
                       modifier = Modifier.minimumInteractiveComponentSize().testTag("batch_delete_button"),
                       contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp),
                     ) {
                       Icon(Icons.Rounded.DeleteOutline, contentDescription = null, modifier = Modifier.size(16.dp), tint = CoralError)
                       Spacer(modifier = Modifier.width(4.dp))
-                      Text("মুছুন", color = CoralError)
+                      Text("মুছুন (${activeSelection.size})", color = CoralError)
                     }
                   }
                 }
@@ -1284,8 +1635,13 @@ fun RecordingsLibraryScreen(
                 durationMs =
                   if (isThisPlaying && playbackState.durationMs > 0) playbackState.durationMs
                   else (recording.durationSeconds * 1000L).toInt().coerceAtLeast(1),
+                waveformAmplitudes =
+                  if (isThisPlaying) playbackState.waveformAmplitudes else emptyList(),
+                isWaveformLoading = isThisPlaying && playbackState.isWaveformLoading,
+                isWaveformReal = isThisPlaying && playbackState.isWaveformReal,
                 isUploading = isUploading,
                 isSharing = sharingRecordingId == recording.id,
+                isDownloading = downloadingRecordingId == recording.id,
                 onToggleSelect = {
                   selectedIds =
                     if (recording.id in selectedIds) selectedIds - recording.id
@@ -1299,6 +1655,13 @@ fun RecordingsLibraryScreen(
                 onCycleSpeed = onCyclePlaybackSpeed,
                 onToggleSpeechBoost = onToggleSpeechBoost,
                 onShare = { onShareRecording(recording) },
+                onDownload = {
+                  onDownloadRecording(recording) { sourceFile, fileName, _ ->
+                    pendingLegacyDownload = sourceFile to fileName
+                    AppLockController.suppressNextBackgroundLock()
+                    legacyAudioDownloadLauncher.launch(fileName)
+                  }
+                },
                 onUpload = { onUploadOne(recording) },
                 onTagClick = { clickedTag ->
                   selectedTagFilter =
@@ -1350,6 +1713,40 @@ fun RecordingsLibraryScreen(
         .distinctBy { it.lowercase() }
     }
 
+  exportDialogState?.let { dialogState ->
+    ExportBackupDialog(
+      allRecordings = dialogState.allRecordings,
+      filteredRecordings = dialogState.filteredRecordings,
+      selectedRecordings = dialogState.selectedRecordings,
+      starredIds = starredIds,
+      initialScope = dialogState.initialScope,
+      initialFormat = dialogState.initialFormat,
+      isExporting = isExportingCsv,
+      onDismiss = { exportDialogState = null },
+      onSaveToDevice = { format, scope, recordings, useBnHeaders ->
+        launchSafExport(
+          format = format,
+          scope = scope,
+          recordings = recordings,
+          useBengaliCsvHeaders = useBnHeaders,
+          resolver = dialogState.resolveDeviceLabel,
+        )
+        exportDialogState = null
+      },
+      onShareFile = { format, scope, recordings, useBnHeaders ->
+        onShareBackup(
+          format,
+          scope.key,
+          scope.labelBn,
+          recordings,
+          useBnHeaders,
+          dialogState.resolveDeviceLabel,
+        )
+        exportDialogState = null
+      },
+    )
+  }
+
   if (showBatchTagDialog && selectedRecordingsForBatch.isNotEmpty()) {
     BatchTagDialog(
       selectedCount = selectedRecordingsForBatch.size,
@@ -1364,13 +1761,121 @@ fun RecordingsLibraryScreen(
   }
 
   if (showBatchDeleteConfirm && selectedRecordingsForBatch.isNotEmpty()) {
+    val totalSelectedBytes =
+      selectedRecordingsForBatch.sumOf { it.fileSizeBytes.coerceAtLeast(0L) }
+    val totalSelectedChunks =
+      selectedRecordingsForBatch.sumOf { it.audioChunkCount.coerceAtLeast(0L) }
+    val starredInSelection =
+      selectedRecordingsForBatch.filter { it.starred || it.id in starredIds }
+    val unstarredInSelection =
+      selectedRecordingsForBatch.filterNot { it.starred || it.id in starredIds }
+    val syncedCloudCount = selectedRecordingsForBatch.count { it.hasCloudAudio() }
+
     AlertDialog(
       onDismissRequest = { showBatchDeleteConfirm = false },
-      title = { Text("${selectedRecordingsForBatch.size}টি রেকর্ডিং মুছে ফেলবেন?") },
+      title = {
+        Text("${selectedRecordingsForBatch.size}টি রেকর্ডিং পরিষ্কার করবেন?")
+      },
       text = {
-        Text(
-          "নির্বাচিত ${selectedRecordingsForBatch.size}টি কল রেকর্ডিংয়ের অডিও এবং ক্লাউড ডাটাবেস রেকর্ড স্থায়ীভাবে মুছে যাবে।"
-        )
+        Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+          Text(
+            text =
+              "মোট আনুমানিক সাইজ: ${formatFileSize(totalSelectedBytes)}" +
+                if (totalSelectedChunks > 0L) " • ${totalSelectedChunks}টি ক্লাউড চ্যাঙ্ক" else "",
+            style = MaterialTheme.typography.labelLarge.copy(fontFamily = MonoFontFamily),
+            color = CyanSecondary,
+          )
+          Text(
+            text =
+              "আপনি চাইলে শুধু ফোনের লোকাল কপি মুছে ক্লাউডে ব্যাকআপ রাখতে পারেন, অথবা লোকাল ও ক্লাউড দুই জায়গা থেকেই স্থায়ীভাবে মুছতে পারেন।",
+            style = MaterialTheme.typography.bodySmall,
+          )
+
+          if (starredInSelection.isNotEmpty()) {
+            Surface(
+              color = AmberContainer.copy(alpha = 0.5f),
+              shape = MaterialTheme.shapes.small,
+              modifier =
+                Modifier.fillMaxWidth()
+                  .border(1.dp, AmberWarning.copy(alpha = 0.5f), MaterialTheme.shapes.small),
+            ) {
+              Row(
+                modifier = Modifier.padding(10.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+              ) {
+                Icon(
+                  Icons.Rounded.WarningAmber,
+                  contentDescription = null,
+                  tint = AmberWarning,
+                  modifier = Modifier.size(18.dp),
+                )
+                Text(
+                  text =
+                    "সতর্কতা: সিলেকশনে ${starredInSelection.size}টি স্টার্ড (গুরুত্বপূর্ণ) কল আছে!",
+                  style = MaterialTheme.typography.labelSmall,
+                  color = AmberWarning,
+                )
+              }
+            }
+          }
+
+          if (syncedCloudCount > 0) {
+            OutlinedButton(
+              onClick = {
+                val targetList =
+                  if (starredInSelection.isNotEmpty() && unstarredInSelection.isNotEmpty()) {
+                    unstarredInSelection
+                  } else {
+                    selectedRecordingsForBatch
+                  }
+                onBatchDeleteLocalOnly(targetList)
+                showBatchDeleteConfirm = false
+                selectedIds = emptySet()
+              },
+              modifier =
+                Modifier.fillMaxWidth()
+                  .minimumInteractiveComponentSize()
+                  .testTag("batch_delete_local_only_button"),
+            ) {
+              Text(
+                text =
+                  if (starredInSelection.isNotEmpty() && unstarredInSelection.isNotEmpty()) {
+                    "আনস্টার্ড লোকাল কপি মুছুন (${unstarredInSelection.size}টি)"
+                  } else {
+                    "শুধু লোকাল কপি মুছুন (ক্লাউডে রাখুন)"
+                  },
+                color = EmeraldBright,
+              )
+            }
+          }
+
+          if (starredInSelection.isNotEmpty() && unstarredInSelection.isNotEmpty()) {
+            OutlinedButton(
+              onClick = {
+                onBatchDelete(unstarredInSelection)
+                showBatchDeleteConfirm = false
+                selectedIds = emptySet()
+              },
+              modifier =
+                Modifier.fillMaxWidth()
+                  .minimumInteractiveComponentSize()
+                  .testTag("batch_delete_unstarred_only_button"),
+            ) {
+              Icon(
+                Icons.Rounded.Star,
+                contentDescription = null,
+                tint = AmberWarning,
+                modifier = Modifier.size(15.dp),
+              )
+              Spacer(modifier = Modifier.width(6.dp))
+              Text(
+                text = "স্টার্ড বাদ দিয়ে স্থায়ী মুছুন (${unstarredInSelection.size}টি)",
+                color = AmberWarning,
+              )
+            }
+          }
+        }
       },
       confirmButton = {
         Button(
@@ -1380,8 +1885,9 @@ fun RecordingsLibraryScreen(
             selectedIds = emptySet()
           },
           colors = ButtonDefaults.buttonColors(containerColor = CoralError),
+          modifier = Modifier.testTag("confirm_batch_delete_button"),
         ) {
-          Text("সবগুলো মুছুন")
+          Text("স্থায়ীভাবে মুছুন (${selectedRecordingsForBatch.size})")
         }
       },
       dismissButton = {

@@ -84,7 +84,11 @@ fun describeFirestoreErrorBn(exception: Throwable?): String {
     FirebaseFirestoreException.Code.RESOURCE_EXHAUSTED ->
       "Firebase কোটা সীমা পূর্ণ (RESOURCE_EXHAUSTED) — কিছুক্ষণ পর চেষ্টা করুন"
     FirebaseFirestoreException.Code.FAILED_PRECONDITION ->
-      "Firebase প্রি-কন্ডিশন ব্যর্থ (FAILED_PRECONDITION): ${rawMsg.take(80)}"
+      if (lower.contains("index") || lower.contains("requires an index")) {
+        "কম্পোজিট ইনডেক্স প্রয়োজন (FAILED_PRECONDITION) — অটো ফলব্যাক চালু করে সেটিংস থেকে ইনডেক্স যাচাই করুন"
+      } else {
+        "Firebase প্রি-কন্ডিশন ব্যর্থ (FAILED_PRECONDITION): ${rawMsg.take(80)}"
+      }
     FirebaseFirestoreException.Code.NOT_FOUND ->
       "Firebase ডকুমেন্ট/ডাটাবেজ পাওয়া যায়নি (NOT_FOUND)"
     FirebaseFirestoreException.Code.ALREADY_EXISTS ->

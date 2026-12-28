@@ -31,6 +31,7 @@ import com.example.MainActivity
 import com.example.R
 import com.example.data.AppCheckInitializer
 import com.example.data.CallSyncRepository
+import com.example.data.FirestoreIndexVerifier
 import com.example.data.LocalPrefsStore
 import com.google.firebase.Firebase
 import com.google.firebase.auth.auth
@@ -637,7 +638,17 @@ class CallMonitorService : Service() {
           .orderBy("createdAt", Query.Direction.DESCENDING)
           .limit(15)
           .addSnapshotListener { snap, err ->
-            if (err != null || snap == null) return@addSnapshotListener
+            if (err != null) {
+              if (FirestoreIndexVerifier.isMissingIndexError(err)) {
+                FirestoreIndexVerifier.markFallbackRequired(
+                  FirestoreIndexVerifier.KEY_SYNC_BATCHES_TIMELINE,
+                  err.message,
+                )
+              }
+              Log.w(TAG, "sync_batches listener error: ${err.message}")
+              return@addSnapshotListener
+            }
+            if (snap == null) return@addSnapshotListener
             val prefs = LocalPrefsStore(applicationContext)
             if (isInitialBatchesSnapshot) {
               isInitialBatchesSnapshot = false
@@ -714,7 +725,11 @@ class CallMonitorService : Service() {
           .orderBy("updatedAt", Query.Direction.DESCENDING)
           .limit(25)
           .addSnapshotListener { snap, err ->
-            if (err != null || snap == null) return@addSnapshotListener
+            if (err != null) {
+              Log.w(TAG, "recordings alert listener error: ${err.message}")
+              return@addSnapshotListener
+            }
+            if (snap == null) return@addSnapshotListener
             if (isInitialRecordingsSnapshot) {
               isInitialRecordingsSnapshot = false
               snap.documents.forEach { knownServerRecordingIds.add(it.id) }

@@ -44,6 +44,7 @@ object CsvReportExporter {
   fun buildCsvContent(
     recordings: List<CallRecording>,
     deviceNameResolver: (CallRecording) -> String = { it.deviceName },
+    starredIds: Set<String> = emptySet(),
   ): String {
     val dateFmt = SimpleDateFormat("yyyy-MM-dd HH:mm:ss", Locale.US)
     val sb = StringBuilder()
@@ -60,6 +61,7 @@ object CsvReportExporter {
         "স্ট্যাটাস",
         "ডিভাইস",
         "ট্যাগ",
+        "স্টার্ড",
         "নোট",
         "ফাইলের নাম",
       ).joinToString(",") { csvCell(it) }
@@ -84,6 +86,7 @@ object CsvReportExporter {
         }
       val sizeKb = String.format(Locale.US, "%.1f", rec.fileSizeBytes.coerceAtLeast(0L) / 1024.0)
       val tagsText = rec.tags.joinToString(" | ") { "#$it" }
+      val starredLabel = if (rec.id in starredIds) "হ্যাঁ" else "না"
       val row =
         listOf(
           dateText,
@@ -95,6 +98,7 @@ object CsvReportExporter {
           statusLabel,
           deviceNameResolver(rec),
           tagsText,
+          starredLabel,
           rec.notes,
           rec.fileName,
         )
@@ -156,4 +160,88 @@ object CsvReportExporter {
     val escaped = safe.replace("\"", "\"\"")
     return "\"$escaped\""
   }
+
+  suspend fun writeBackupFile(
+    context: Context,
+    fileName: String,
+    content: String,
+  ): File =
+    withContext(Dispatchers.IO) {
+      pruneOldReports(context)
+      val dir = getReportsDir(context)
+      val safeName =
+        fileName
+          .replace(Regex("[^A-Za-z0-9._-]"), "_")
+          .trim('_')
+          .ifBlank { "callsync_backup.txt" }
+      val file = File(dir, safeName)
+      file.writeText(content, StandardCharsets.UTF_8)
+      file
+    }
+
+  suspend fun writeBackupToUri(
+    context: Context,
+    uri: android.net.Uri,
+    content: String,
+  ): Result<Long> =
+    withContext(Dispatchers.IO) {
+      runCatching {
+        val bytes = content.toByteArray(StandardCharsets.UTF_8)
+        val out =
+          context.applicationContext.contentResolver.openOutputStream(uri)
+            ?: error("নির্বাচিত লোকেশনে ফাইল খোলা যায়নি")
+        out.use { stream ->
+          stream.write(bytes)
+          stream.flush()
+        }
+        bytes.size.toLong()
+      }
+    }
+
+  fun launchBackupShareChooser(
+    activityContext: Context,
+    backupFile: File,
+    format: BackupExportFormat,
+    recordCount: Int,
+    scopeLabelBn: String,
+  ): Result<Unit> =
+    runCatching {
+      val authority = "${activityContext.packageName}.fileprovider"
+      val contentUri = FileProvider.getUriForFile(activityContext, authority, backupFile)
+      val shareIntent =
+        Intent(Intent.ACTION_SEND).apply {
+          type = format.mimeType
+          putExtra(Intent.EXTRA_STREAM, contentUri)
+          putExtra(
+            Intent.EXTRA_SUBJECT,
+            "CallSync ব্যাকআপ — $scopeLabelBn (${recordCount}টি, ${format.labelBn})",
+          )
+          putExtra(
+            Intent.EXTRA_TEXT,
+            "CallSync থেকে এক্সপোর্টকৃত $scopeLabelBn ($recordCount টি কল রেকর্ডিং) এর ${format.labelBn} ব্যাকআপ ফাইল।",
+          )
+          addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+        }
+      val chooser =
+        Intent.createChooser(shareIntent, "${format.labelBn} ব্যাকআপ শেয়ার / সেভ করুন").apply {
+          addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+          addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+        }
+      AppLockController.suppressNextBackgroundLock()
+      activityContext.startActivity(chooser)
+    }
+}
+
+enum class BackupExportFormat(
+  val extension: String,
+  val mimeType: String,
+  val labelBn: String,
+) {
+  CSV(extension = "csv", mimeType = "text/csv", labelBn = "CSV"),
+  JSON(extension = "json", mimeType = "application/json", labelBn = "JSON"),
+  EXCEL(
+    extension = "xls",
+    mimeType = "application/vnd.ms-excel",
+    labelBn = "Excel",
+  ),
 }

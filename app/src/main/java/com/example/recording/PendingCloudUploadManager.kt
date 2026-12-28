@@ -136,6 +136,7 @@ data class FlushProgress(
   val completed: Int,
   val total: Int,
   val currentFileName: String,
+  val phaseLabel: String = "",
 )
 
 /**
@@ -146,7 +147,7 @@ data class FlushProgress(
 object PendingCloudUploadManager {
   private const val TAG = "PendingCloudUploadMgr"
   private const val QUEUE_FILE_NAME = ".callsync_pending_queue.json"
-  private const val NETWORK_OP_TIMEOUT_MS = 35_000L
+  private const val NETWORK_OP_TIMEOUT_MS = 60_000L
   private const val MISSING_FILE_GRACE_MS = 30_000L
   private const val BASE_RETRY_BACKOFF_MS = 15_000L
   private const val MAX_RETRY_BACKOFF_MS = 5 * 60_000L
@@ -271,7 +272,7 @@ object PendingCloudUploadManager {
       }
       syncSnapshotLocked()
     }
-    PendingUploadSyncScheduler.enqueueImmediateSync(appCtx)
+    PendingUploadSyncScheduler.enqueueImmediateSync(appCtx, forceRetry = !_isFlushingFlow.value)
     PendingUploadSyncScheduler.ensurePeriodicSync(appCtx)
   }
 
@@ -302,9 +303,13 @@ object PendingCloudUploadManager {
 
   private fun retryBackoffMs(syncAttempts: Int): Long {
     if (syncAttempts <= 0) return 0L
-    if (syncAttempts >= 6) return MAX_POISON_RETRY_BACKOFF_MS
-    val shift = (syncAttempts - 1).coerceIn(0, 5)
-    return (BASE_RETRY_BACKOFF_MS * (1L shl shift)).coerceAtMost(MAX_RETRY_BACKOFF_MS)
+    val baseMs =
+      if (syncAttempts >= 6) MAX_POISON_RETRY_BACKOFF_MS
+      else (BASE_RETRY_BACKOFF_MS * (1L shl (syncAttempts - 1).coerceIn(0, 5)))
+        .coerceAtMost(MAX_RETRY_BACKOFF_MS)
+    // Add 0–25% jitter so multiple failed records do not retry simultaneously.
+    val jitterMs = kotlin.random.Random.nextLong(0L, (baseMs / 4L).coerceAtLeast(1L))
+    return baseMs + jitterMs
   }
 
   fun triggerImmediateFlushAsync(
@@ -378,6 +383,7 @@ object PendingCloudUploadManager {
                 compareByDescending<PendingCloudUploadItem> {
                   !prioritizeRecordingId.isNullOrBlank() && it.targetRecordingId == prioritizeRecordingId
                 }
+                  .thenBy { it.chunksUploaded }
                   .thenBy { it.syncAttempts }
                   .thenBy { it.fileSizeBytes }
                   .thenByDescending { it.createdAtEpochMs }
@@ -454,12 +460,20 @@ object PendingCloudUploadManager {
 
             var freshlyCreatedDoc = false
             if (!item.recordCreated) {
+              _flushProgressFlow.value =
+                FlushProgress(
+                  completed = processedIndex,
+                  total = totalEligible,
+                  currentFileName = item.displayFileName,
+                  phaseLabel = "Firestore রেকর্ড তৈরি হচ্ছে...",
+                )
               val createRes =
                 withTimeoutOrNull(NETWORK_OP_TIMEOUT_MS) {
                   repository.createRecordingRecord(
                     userId = uid,
                     recording = recordModel,
                     preferredRecordingId = item.targetRecordingId,
+                    checkExistingOnServer = item.syncAttempts > 0,
                   )
                 }
               if (createRes == null || createRes.isFailure) {
@@ -483,6 +497,13 @@ object PendingCloudUploadManager {
             }
 
             if (!item.chunksUploaded) {
+              _flushProgressFlow.value =
+                FlushProgress(
+                  completed = processedIndex,
+                  total = totalEligible,
+                  currentFileName = item.displayFileName,
+                  phaseLabel = "Firestore অডিও চ্যাঙ্ক আপলোড হচ্ছে...",
+                )
               val chunkSizeBytes = if (localFile.length() <= 25_000_000L) 256_000L else 540_000L
               val estimatedChunks = ((localFile.length() + chunkSizeBytes - 1L) / chunkSizeBytes).coerceIn(1L, 100L)
               val adaptiveTimeoutMs = (estimatedChunks * 45_000L).coerceIn(90_000L, 480_000L)
@@ -534,6 +555,13 @@ object PendingCloudUploadManager {
             }
 
             if (shouldSendWebhook && !item.webhookCompleted) {
+              _flushProgressFlow.value =
+                FlushProgress(
+                  completed = processedIndex,
+                  total = totalEligible,
+                  currentFileName = item.displayFileName,
+                  phaseLabel = "ওয়েবসাইট ওয়েবহুকে পাঠানো হচ্ছে...",
+                )
               val outcome =
                 withTimeoutOrNull(NETWORK_OP_TIMEOUT_MS) {
                   webhookUploader.uploadRecording(

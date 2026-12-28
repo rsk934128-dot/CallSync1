@@ -97,6 +97,7 @@ import com.example.recording.SyncNotificationHelper
 import com.example.shizuku.ShizukuManager
 import com.example.shizuku.ShizukuUiState
 import com.example.ui.auth.signOutUser
+import com.example.ui.screens.BackupScheduleSettingsScreen
 import com.example.ui.screens.RecorderDialerScreen
 import com.example.ui.screens.RecordingsLibraryScreen
 import com.example.ui.screens.WebhookSetupScreen
@@ -138,6 +139,8 @@ private enum class AppDestination(
     unselectedIcon = Icons.Outlined.CloudSync,
   ),
 }
+
+private const val ROUTE_BACKUP_SCHEDULE = "backup_schedule"
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -198,17 +201,24 @@ fun AuthenticatedCallSyncShell(
   val storageSummary by vm.storageSummary.collectAsStateWithLifecycle()
   val isCleaningStorage by vm.isCleaningStorage.collectAsStateWithLifecycle()
   val sharingRecordingId by vm.sharingRecordingId.collectAsStateWithLifecycle()
+  val downloadingRecordingId by vm.downloadingRecordingId.collectAsStateWithLifecycle()
   val queuedUploadCount by vm.pendingQueueCount.collectAsStateWithLifecycle()
   val flushProgress by vm.flushProgress.collectAsStateWithLifecycle()
   val lastSyncError by vm.lastSyncError.collectAsStateWithLifecycle()
   val isOnline by vm.isOnlineFlow.collectAsStateWithLifecycle()
   val lastSyncedEpochMs by vm.lastSyncedEpochMs.collectAsStateWithLifecycle()
   val isVerifyingSyncHealth by vm.isVerifyingSyncHealth.collectAsStateWithLifecycle()
+  val firestoreDiagnostics by vm.firestoreDiagnostics.collectAsStateWithLifecycle()
   val isExportingCsv by vm.isExportingCsv.collectAsStateWithLifecycle()
+  val isBatchDeleting by vm.isBatchDeleting.collectAsStateWithLifecycle()
   val downloadAllProgress by vm.downloadAllProgress.collectAsStateWithLifecycle()
   val minRecordingDurationSeconds by vm.minRecordingDurationSeconds.collectAsStateWithLifecycle()
   val skipSilentRecordings by vm.skipSilentRecordings.collectAsStateWithLifecycle()
+  val callFilterConfig by vm.callFilterConfig.collectAsStateWithLifecycle()
   val cloudStorageQuotaMb by vm.cloudStorageQuotaMb.collectAsStateWithLifecycle()
+  val dateRangeQueryState by vm.dateRangeQueryState.collectAsStateWithLifecycle()
+  val backupScheduleConfig by vm.backupScheduleConfig.collectAsStateWithLifecycle()
+  val backupWorkStatus by vm.backupWorkStatus.collectAsStateWithLifecycle()
 
   val requiredPermissions =
     remember {
@@ -532,7 +542,9 @@ fun AuthenticatedCallSyncShell(
         if (!useRail) {
           NavigationBar(containerColor = SlateSurface) {
             AppDestination.entries.forEach { dest ->
-              val selected = currentRoute == dest.route
+              val selected =
+                currentRoute == dest.route ||
+                  (dest == AppDestination.WEBHOOK && currentRoute == ROUTE_BACKUP_SCHEDULE)
               NavigationBarItem(
                 selected = selected,
                 onClick = { navigateToTab(dest) },
@@ -562,7 +574,9 @@ fun AuthenticatedCallSyncShell(
             containerColor = SlateSurface,
           ) {
             AppDestination.entries.forEach { dest ->
-              val selected = currentRoute == dest.route
+              val selected =
+                currentRoute == dest.route ||
+                  (dest == AppDestination.WEBHOOK && currentRoute == ROUTE_BACKUP_SCHEDULE)
               NavigationRailItem(
                 selected = selected,
                 onClick = { navigateToTab(dest) },
@@ -686,6 +700,12 @@ fun AuthenticatedCallSyncShell(
                 onSelectMinRecordingDuration = { vm.setMinRecordingDurationSeconds(it) },
                 skipSilentRecordings = skipSilentRecordings,
                 onToggleSkipSilentRecordings = { vm.setSkipSilentRecordings(it) },
+                callFilterConfig = callFilterConfig,
+                onSelectDirectionFilter = { vm.setCallDirectionFilter(it) },
+                onSelectContactFilterMode = { vm.setContactFilterMode(it) },
+                onAddFilteredNumber = { vm.addFilteredContactNumber(it) },
+                onRemoveFilteredNumber = { vm.removeFilteredContactNumber(it) },
+                onClearFilteredNumbers = { vm.clearFilteredContactNumbers() },
                 cloudStorageQuotaMb = cloudStorageQuotaMb,
                 onCycleCloudStorageQuotaMb = { vm.cycleCloudStorageQuotaMb() },
                 queuedUploadCount = queuedUploadCount,
@@ -724,6 +744,10 @@ fun AuthenticatedCallSyncShell(
             composable(AppDestination.RECORDINGS.route) {
               RecordingsLibraryScreen(
                 recordingsState = recordingsState,
+                dateRangeQueryState = dateRangeQueryState,
+                onDateRangeQueryChange = { startMs, endMs ->
+                  vm.updateFirestoreDateRangeQuery(startMs, endMs)
+                },
                 playbackState = playbackState,
                 uploadingIds = uploadingIds,
                 starredIds = starredIds,
@@ -733,6 +757,7 @@ fun AuthenticatedCallSyncShell(
                 cloudStorageQuotaMb = cloudStorageQuotaMb,
                 onCycleCloudStorageQuotaMb = { vm.cycleCloudStorageQuotaMb() },
                 sharingRecordingId = sharingRecordingId,
+                downloadingRecordingId = downloadingRecordingId,
                 queuedUploadCount = queuedUploadCount,
                 flushProgress = flushProgress,
                 lastSyncError = lastSyncError,
@@ -762,6 +787,12 @@ fun AuthenticatedCallSyncShell(
                 onToggleAutoDeleteAfter30Days = { vm.toggleAutoDeleteAfter30Days(it) },
                 onRunStorageCleanup = { vm.runManualStorageCleanup(it) },
                 onShareRecording = { vm.shareRecording(context, it) },
+                onDownloadRecording = { rec, onLegacyPicker ->
+                  vm.downloadRecordingToDevice(rec, onLegacyPicker)
+                },
+                onFinishLegacyAudioDownload = { sourceFile, uri, displayName ->
+                  vm.finishLegacyAudioDownload(sourceFile, uri, displayName)
+                },
                 onTogglePlay = { vm.togglePlay(it) },
                 onPlayWithQueue = { rec, queue -> vm.togglePlay(rec, queue) },
                 onSkipPrevious = { vm.playPreviousInQueue() },
@@ -780,6 +811,28 @@ fun AuthenticatedCallSyncShell(
                 onExportCsvReport = { recs, resolver ->
                   vm.exportCsvReport(context, recs, resolver)
                 },
+                onExportBackupToUri = { uri, format, scopeKey, scopeLabelBn, recs, useBnHeaders, resolver ->
+                  vm.exportBackupToUri(
+                    destinationUri = uri,
+                    format = format,
+                    scopeKey = scopeKey,
+                    scopeLabelBn = scopeLabelBn,
+                    recordings = recs,
+                    useBengaliCsvHeaders = useBnHeaders,
+                    deviceNameResolver = resolver,
+                  )
+                },
+                onShareBackup = { format, scopeKey, scopeLabelBn, recs, useBnHeaders, resolver ->
+                  vm.shareBackupFile(
+                    activityContext = context,
+                    format = format,
+                    scopeKey = scopeKey,
+                    scopeLabelBn = scopeLabelBn,
+                    recordings = recs,
+                    useBengaliCsvHeaders = useBnHeaders,
+                    deviceNameResolver = resolver,
+                  )
+                },
                 onDownloadAllRecent = { vm.downloadRecentCloudRecordings(it) },
                 onEditDetails = { id, phoneNumber, name, notes, tags ->
                   vm.updateRecordingDetails(id, name, notes, tags, phoneNumber)
@@ -787,6 +840,8 @@ fun AuthenticatedCallSyncShell(
                 onDeleteRecording = { vm.deleteRecording(it) },
                 onBatchAddTags = { recs, tags -> vm.batchAddTags(recs, tags) },
                 onBatchDelete = { recs -> vm.batchDeleteRecordings(recs) },
+                onBatchDeleteLocalOnly = { recs -> vm.batchDeleteLocalCopiesOnly(recs) },
+                isBatchDeleting = isBatchDeleting,
                 onOpenRecorder = { navigateToTab(AppDestination.RECORDER) },
               )
             }
@@ -856,6 +911,38 @@ fun AuthenticatedCallSyncShell(
                 onVerifySyncHealthNow = { vm.verifySyncHealthNow() },
                 onPingAllDevices = { vm.triggerAllDevicesSync() },
                 onCopyDeviceId = { id -> vm.notifyDeviceIdCopied(id) },
+                recordings = (recordingsState as? UiState.Success)?.data.orEmpty(),
+                cloudStorageQuotaMb = cloudStorageQuotaMb,
+                firestoreDiagnostics = firestoreDiagnostics,
+                onRunFirestoreDiagnosticsProbe = { vm.runFirestoreDiagnosticsProbe() },
+                onVerifyCompositeIndexes = { vm.runCompositeIndexVerification() },
+                onCycleCloudStorageQuotaMb = { vm.cycleCloudStorageQuotaMb() },
+                backupScheduleConfig = backupScheduleConfig,
+                backupWorkStatus = backupWorkStatus,
+                onOpenBackupSchedule = {
+                  navController.navigate(ROUTE_BACKUP_SCHEDULE) {
+                    launchSingleTop = true
+                  }
+                },
+              )
+            }
+
+            composable(ROUTE_BACKUP_SCHEDULE) {
+              BackupScheduleSettingsScreen(
+                config = backupScheduleConfig,
+                workStatus = backupWorkStatus,
+                pendingQueueCount = queuedUploadCount,
+                isOnline = isOnline,
+                onSelectFrequency = { freq -> vm.updateBackupSchedule(frequency = freq) },
+                onSelectNetworkPolicy = { policy -> vm.updateBackupSchedule(networkPolicy = policy) },
+                onToggleRequireBatteryNotLow = { enabled ->
+                  vm.updateBackupSchedule(requireBatteryNotLow = enabled)
+                },
+                onToggleRequireCharging = { enabled ->
+                  vm.updateBackupSchedule(requireCharging = enabled)
+                },
+                onRunBackupNow = { vm.triggerBackupNowFromSchedule() },
+                onBack = { navController.popBackStack() },
               )
             }
           }

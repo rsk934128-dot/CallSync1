@@ -40,6 +40,9 @@ data class PlaybackState(
   val playbackSpeed: Float = 1.0f,
   val autoPlayNext: Boolean = true,
   val repeatMode: RepeatMode = RepeatMode.OFF,
+  val waveformAmplitudes: List<Float> = emptyList(),
+  val isWaveformLoading: Boolean = false,
+  val isWaveformReal: Boolean = false,
   val error: String? = null,
 )
 
@@ -49,6 +52,7 @@ class AudioPlaybackManager(private val scope: CoroutineScope) {
   private var audioFocusRequest: AudioFocusRequest? = null
   private var audioManagerRef: AudioManager? = null
   private var progressJob: Job? = null
+  private var waveformJob: Job? = null
   private var boostEnabled: Boolean = true
   private var currentSpeed: Float = 1.0f
   private var autoPlayNextEnabled: Boolean = true
@@ -209,8 +213,10 @@ class AudioPlaybackManager(private val scope: CoroutineScope) {
           playbackSpeed = currentSpeed,
           autoPlayNext = autoPlayNextEnabled,
           repeatMode = currentRepeatMode,
+          isWaveformLoading = true,
         )
       startProgressLoop()
+      startWaveformExtraction(recordingId, file)
     } catch (e: Exception) {
       releasePlayerOnly()
       _state.value =
@@ -255,6 +261,7 @@ class AudioPlaybackManager(private val scope: CoroutineScope) {
 
   fun stop() {
     progressJob?.cancel()
+    waveformJob?.cancel()
     releasePlayerOnly()
     _state.value =
       PlaybackState(
@@ -263,6 +270,23 @@ class AudioPlaybackManager(private val scope: CoroutineScope) {
         autoPlayNext = autoPlayNextEnabled,
         repeatMode = currentRepeatMode,
       )
+  }
+
+  private fun startWaveformExtraction(recordingId: String, file: File) {
+    waveformJob?.cancel()
+    waveformJob =
+      scope.launch {
+        val data = AudioWaveformExtractor.extract(recordingId, file)
+        val current = _state.value
+        if (current.activeRecordingId == recordingId) {
+          _state.value =
+            current.copy(
+              waveformAmplitudes = data.amplitudes,
+              isWaveformLoading = false,
+              isWaveformReal = data.isDecodedFromAudio,
+            )
+        }
+      }
   }
 
   private fun applyPlaybackSpeedIfPlaying() {

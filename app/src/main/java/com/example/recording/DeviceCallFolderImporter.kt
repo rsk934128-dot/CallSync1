@@ -12,6 +12,7 @@ import com.example.data.AppCheckInitializer
 import com.example.data.CallSyncRepository
 import com.example.data.LocalPrefsStore
 import com.example.model.CallDirection
+import com.example.model.CallRecordingFilterEvaluator
 import com.google.firebase.Firebase
 import com.google.firebase.auth.auth
 import java.io.File
@@ -522,7 +523,9 @@ object DeviceCallFolderImporter {
         var importedCount = 0
         var hiddenOriginalsCount = 0
         var skippedShortCount = 0
+        var skippedFilteredCount = 0
         val minDurationSec = prefs.minRecordingDurationSeconds
+        val callFilterConfig = prefs.getCallRecordingFilterConfig()
 
         for (candidate in candidates) {
           val docUri = DocumentsContract.buildDocumentUriUsingTree(treeUri, candidate.docId)
@@ -609,6 +612,27 @@ object DeviceCallFolderImporter {
             finalDirection = resolved.direction
           }
 
+          if (finalDirection != CallDirection.MANUAL) {
+            val filterDecision =
+              CallRecordingFilterEvaluator.shouldRecordCall(
+                config = callFilterConfig,
+                direction = finalDirection,
+                phoneNumber = finalPhone,
+                contactName = finalContact,
+              )
+            if (!filterDecision.allowed) {
+              try {
+                finalVaultFile.delete()
+                if (rawVaultFile.absolutePath != finalVaultFile.absolutePath) {
+                  rawVaultFile.delete()
+                }
+              } catch (_: Exception) {}
+              prefs.markDeviceFileImported(candidate.signatureKey)
+              skippedFilteredCount += 1
+              continue
+            }
+          }
+
           val tags =
             if (folderCategory.isNotBlank()) listOf(folderCategory) else emptyList()
 
@@ -676,7 +700,10 @@ object DeviceCallFolderImporter {
         val remainingNote =
           if (remainingCount > 0) " (আরও ${remainingCount}টি বাকি আছে — স্বয়ংক্রিয়ভাবে চলবে)" else ""
         val skippedNote =
-          if (skippedShortCount > 0) " • ${skippedShortCount}টি ছোট কল বাদ" else ""
+          buildString {
+            if (skippedShortCount > 0) append(" • ${skippedShortCount}টি ছোট কল বাদ")
+            if (skippedFilteredCount > 0) append(" • ${skippedFilteredCount}টি ফিল্টারে বাদ")
+          }
         val summary =
           when {
             importedCount > 0 && uploadedNow > 0 && hiddenOriginalsCount > 0 ->

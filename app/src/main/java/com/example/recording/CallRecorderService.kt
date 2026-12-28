@@ -18,7 +18,9 @@ import androidx.core.content.ContextCompat
 import com.example.MainActivity
 import com.example.R
 import com.example.data.AppCheckInitializer
+import com.example.data.LocalPrefsStore
 import com.example.model.CallDirection
+import com.example.model.CallRecordingFilterEvaluator
 
 class CallRecorderService : Service() {
 
@@ -68,6 +70,22 @@ class CallRecorderService : Service() {
   ): Boolean {
     val engine = recordingEngine ?: return false
     if (engine.isActiveOrPending || isSessionPendingOrActive) return true
+
+    if (direction != CallDirection.MANUAL) {
+      val filterDecision =
+        CallRecordingFilterEvaluator.shouldRecordCall(
+          config = LocalPrefsStore(this).getCallRecordingFilterConfig(),
+          direction = direction,
+          phoneNumber = phoneNumber,
+          contactName = contactName,
+        )
+      if (!filterDecision.allowed) {
+        Log.i(TAG, "CallRecorderService skipped filtered call: ${filterDecision.reasonBn}")
+        RecorderStateHolder.onStopped(filterDecision.reasonBn)
+        stopSelf()
+        return false
+      }
+    }
 
     val hasMicPermission =
       ContextCompat.checkSelfPermission(this, Manifest.permission.RECORD_AUDIO) ==
